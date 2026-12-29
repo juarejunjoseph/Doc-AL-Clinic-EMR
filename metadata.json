@@ -1,0 +1,6 @@
+{
+  "name": "Doc AL Clinic EMR",
+  "description": "Outpatient clinic queue, electronic medical records, prefilled prescriptions, Google Drive document scanning, and medicine inventory for Dr. Aldin L. Inocencio (Internal Medicine).",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
