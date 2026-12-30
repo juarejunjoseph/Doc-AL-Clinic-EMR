@@ -18,6 +18,7 @@ services:
 
   app:
     build: .
+    hostname: ${CLINIC_HOSTNAME:-draldin-clinic}
     restart: unless-stopped
     depends_on:
       postgres:
@@ -25,6 +26,8 @@ services:
     environment:
       NODE_ENV: production
       PORT: 3000
+      CLINIC_HOSTNAME: ${CLINIC_HOSTNAME:-draldin-clinic}
+      CLINIC_PORT: ${CLINIC_PORT:-3000}
       SQL_HOST: postgres
       SQL_PORT: 5432
       SQL_DB_NAME: ${SQL_DB_NAME:-docal_clinic}
@@ -34,12 +37,18 @@ services:
       SQL_ADMIN_PASSWORD: ${SQL_ADMIN_PASSWORD:?Set SQL_ADMIN_PASSWORD in .env}
       UPLOAD_DIR: /app/data/uploads
       ADMIN_PASSCODE: ${ADMIN_PASSCODE:-}
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      APP_URL: ${APP_URL:-http://localhost:3000}
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      APP_URL: ${APP_URL:-http://draldin-clinic.local:3000}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-Doc AL Clinics <noreply@localhost>}
     volumes:
       - docal_uploads:/app/data/uploads
     ports:
-      - "3000:3000"
+      - "${CLINIC_PORT:-3000}:3000"
 
 volumes:
   docal_pgdata:

@@ -82,6 +82,7 @@ export const visits = pgTable('visits', {
   diagnosis: text('diagnosis'),
   icd10: text('icd10'),
   doctorAdvice: text('doctor_advice'),
+  nextAppointmentDate: text('next_appointment_date'),
   visitDate: timestamp('visit_date').defaultNow().notNull(),
 });
 
@@ -230,4 +231,52 @@ export const stockReceiptItems = pgTable('stock_receipt_items', {
   batchNumber: text('batch_number').notNull(),
   quantity: integer('quantity').notNull(),
   expiryDate: text('expiry_date').notNull(),
+});
+
+export const emailReminders = pgTable('email_reminders', {
+  id: serial('id').primaryKey(),
+  ownerUid: text('owner_uid').notNull(),
+  patientId: integer('patient_id')
+    .references(() => patients.id, { onDelete: 'cascade' })
+    .notNull(),
+  visitId: integer('visit_id').references(() => visits.id, { onDelete: 'set null' }),
+  patientName: text('patient_name').notNull(),
+  recipientEmail: text('recipient_email').notNull(),
+  clinicLocation: text('clinic_location').notNull(),
+  appointmentDate: text('appointment_date').notNull(),
+  scheduledSendDate: text('scheduled_send_date').notNull(),
+  chiefComplaints: text('chief_complaints'),
+  doctorNote: text('doctor_note'),
+  subject: text('subject').notNull(),
+  status: text('status').default('Scheduled').notNull(), // Scheduled | Sent | Cancelled | Failed
+  sentAt: timestamp('sent_at'),
+  errorMessage: text('error_message'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export interface ClinicBranchSetting {
+  id: string;
+  name: string;
+  address: string;
+  schedule: string;
+}
+
+export const clinicSettings = pgTable('clinic_settings', {
+  id: serial('id').primaryKey(),
+  ownerUid: text('owner_uid').notNull().unique(),
+  clinicName: text('clinic_name').notNull(),
+  doctorName: text('doctor_name').notNull(),
+  doctorCredentials: text('doctor_credentials').notNull(),
+  doctorSpecialty: text('doctor_specialty').notNull(),
+  doctorLicenseNumber: text('doctor_license_number').default('').notNull(),
+  clinicCity: text('clinic_city').notNull(),
+  clinics: jsonb('clinics').$type<ClinicBranchSetting[]>().notNull(),
+  smtpHost: text('smtp_host'),
+  smtpPort: integer('smtp_port').default(587),
+  smtpSecure: boolean('smtp_secure').default(false).notNull(),
+  smtpUser: text('smtp_user'),
+  smtpPass: text('smtp_pass'),
+  smtpFrom: text('smtp_from'),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });

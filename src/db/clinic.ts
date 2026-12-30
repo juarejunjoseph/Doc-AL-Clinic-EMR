@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
-import { and, asc, desc, eq, isNotNull, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, isNotNull, lte, sql } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
+  clinicSettings,
   dispenseRecords,
+  emailReminders,
   inventoryAudits,
   medicalCertificates,
   medicineBatches,
@@ -15,9 +17,13 @@ import {
   stockReceipts,
   users,
   visits,
+  type ClinicBranchSetting,
   type PrescriptionLineItem,
 } from './schema.ts';
+import { DOCTOR_PROFILE } from '../constants/clinic.ts';
 import {
+  buildAppointmentReminderEmail,
+  computeDefaultReminderSendDate,
   formatClinicCode,
   formatPatientNumber,
   getNextPatientSequence,
@@ -26,6 +32,11 @@ import {
 } from '../utils/clinicLogic.ts';
 import { hashPassword, verifyConstantTimeText, verifyPassword } from '../lib/localAuth.ts';
 import { deleteUploadedFileFromDisk, saveDataUrlToDisk } from '../lib/localFiles.ts';
+import {
+  getSmtpStatus,
+  sendAppointmentReminderViaSmtp,
+  type SmtpOverrideConfig,
+} from '../lib/mailer.ts';
 
 const DEFAULT_RX_TEMPLATES: Array<{
   name: string;
@@ -470,6 +481,83 @@ export async function createClinicAccount(payload: {
   return inserted[0];
 }
 
+export async function updateClinicAccount(
+  targetUid: string,
+  actingUid: string,
+  updates: {
+    email?: string;
+    displayName?: string;
+    role?: 'admin' | 'doctor';
+    password?: string;
+  },
+) {
+  const existingRows = await db
+    .select()
+    .from(users)
+    .where(eq(users.uid, targetUid))
+    .limit(1);
+  if (existingRows.length === 0) {
+    throw new Error('Clinic account not found.');
+  }
+  const current = existingRows[0];
+
+  const nextEmail = updates.email ? updates.email.trim().toLowerCase() : current.email;
+  if (!nextEmail) {
+    throw new Error('Username or email cannot be empty.');
+  }
+
+  if (nextEmail !== current.email.toLowerCase()) {
+    const dup = await db
+      .select({ uid: users.uid })
+      .from(users)
+      .where(sql`lower(${users.email}) = ${nextEmail}`)
+      .limit(1);
+    if (dup.length > 0 && dup[0].uid !== targetUid) {
+      throw new Error('Another account already uses that username or email.');
+    }
+  }
+
+  const nextRole = updates.role
+    ? updates.role === 'admin'
+      ? 'admin'
+      : 'doctor'
+    : current.role;
+
+  if (targetUid === actingUid && current.role === 'admin' && nextRole !== 'admin') {
+    throw new Error('You cannot change your own active Admin account to Doctor.');
+  }
+
+  const patch: Partial<typeof users.$inferInsert> = {
+    email: nextEmail,
+    displayName:
+      updates.displayName !== undefined
+        ? updates.displayName.trim() || nextEmail
+        : current.displayName,
+    role: nextRole,
+  };
+
+  if (updates.password && updates.password.trim().length > 0) {
+    if (updates.password.trim().length < 6) {
+      throw new Error('New password must be at least 6 characters.');
+    }
+    patch.passwordHash = hashPassword(updates.password);
+  }
+
+  const updated = await db
+    .update(users)
+    .set(patch)
+    .where(eq(users.uid, targetUid))
+    .returning({
+      uid: users.uid,
+      email: users.email,
+      displayName: users.displayName,
+      role: users.role,
+      createdAt: users.createdAt,
+    });
+
+  return updated[0];
+}
+
 export async function deleteClinicAccount(targetUid: string, actingUid: string) {
   if (targetUid === actingUid) {
     throw new Error('You cannot delete the currently signed-in admin account.');
@@ -477,24 +565,163 @@ export async function deleteClinicAccount(targetUid: string, actingUid: string) 
   await db.delete(users).where(eq(users.uid, targetUid));
 }
 
+function defaultBranches(): ClinicBranchSetting[] {
+  return DOCTOR_PROFILE.clinics.map((c) => ({
+    id: c.id,
+    name: c.name,
+    address: c.address,
+    schedule: c.schedule,
+  }));
+}
+
+async function getRawClinicSettingsRow(ownerUid: string) {
+  const rows = await db
+    .select()
+    .from(clinicSettings)
+    .where(eq(clinicSettings.ownerUid, ownerUid))
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+export async function getPublicClinicProfile(ownerUid: string) {
+  const row = await getRawClinicSettingsRow(ownerUid);
+  if (!row) {
+    return {
+      clinicName: DOCTOR_PROFILE.clinicName,
+      doctorName: DOCTOR_PROFILE.name,
+      doctorCredentials: DOCTOR_PROFILE.credentials,
+      doctorSpecialty: DOCTOR_PROFILE.specialty,
+      doctorLicenseNumber: DOCTOR_PROFILE.licenseNumber,
+      clinicCity: DOCTOR_PROFILE.city,
+      clinics: defaultBranches(),
+    };
+  }
+  return {
+    clinicName: row.clinicName || DOCTOR_PROFILE.clinicName,
+    doctorName: row.doctorName || DOCTOR_PROFILE.name,
+    doctorCredentials: row.doctorCredentials || DOCTOR_PROFILE.credentials,
+    doctorSpecialty: row.doctorSpecialty || DOCTOR_PROFILE.specialty,
+    doctorLicenseNumber: row.doctorLicenseNumber || '',
+    clinicCity: row.clinicCity || DOCTOR_PROFILE.city,
+    clinics: Array.isArray(row.clinics) && row.clinics.length > 0 ? row.clinics : defaultBranches(),
+  };
+}
+
+export async function getAdminClinicSettings(ownerUid: string) {
+  const profile = await getPublicClinicProfile(ownerUid);
+  const row = await getRawClinicSettingsRow(ownerUid);
+  return {
+    ...profile,
+    smtpHost: row?.smtpHost ?? process.env.SMTP_HOST?.trim() ?? '',
+    smtpPort: row?.smtpPort ?? (Number(process.env.SMTP_PORT) || 587),
+    smtpSecure:
+      row !== null ? row.smtpSecure : process.env.SMTP_SECURE === 'true',
+    smtpUser: row?.smtpUser ?? process.env.SMTP_USER?.trim() ?? '',
+    smtpFrom: row?.smtpFrom ?? process.env.SMTP_FROM?.trim() ?? '',
+    smtpPassConfigured: Boolean(row?.smtpPass?.trim() || process.env.SMTP_PASS?.trim()),
+  };
+}
+
+export async function getEffectiveSmtpOverride(ownerUid: string): Promise<SmtpOverrideConfig | null> {
+  const row = await getRawClinicSettingsRow(ownerUid);
+  if (!row) return null;
+  return {
+    smtpHost: row.smtpHost,
+    smtpPort: row.smtpPort,
+    smtpSecure: row.smtpSecure,
+    smtpUser: row.smtpUser,
+    smtpPass: row.smtpPass,
+    smtpFrom: row.smtpFrom,
+  };
+}
+
+export async function updateAdminClinicSettings(
+  ownerUid: string,
+  payload: {
+    clinicName: string;
+    doctorName: string;
+    doctorCredentials: string;
+    doctorSpecialty: string;
+    doctorLicenseNumber: string;
+    clinicCity: string;
+    clinics: ClinicBranchSetting[];
+    smtpHost?: string;
+    smtpPort?: number;
+    smtpSecure?: boolean;
+    smtpUser?: string;
+    smtpPass?: string;
+    clearSmtpPass?: boolean;
+    smtpFrom?: string;
+  },
+) {
+  const existing = await getRawClinicSettingsRow(ownerUid);
+  const sanitizedClinics = (Array.isArray(payload.clinics) ? payload.clinics : [])
+    .map((c, idx) => ({
+      id: (c.id || `clinic-${idx + 1}`).trim(),
+      name: (c.name || '').trim(),
+      address: (c.address || '').trim(),
+      schedule: (c.schedule || '').trim(),
+    }))
+    .filter((c) => c.name.length > 0);
+
+  const finalClinics = sanitizedClinics.length > 0 ? sanitizedClinics : defaultBranches();
+  const nextSmtpPass = payload.clearSmtpPass
+    ? null
+    : payload.smtpPass && payload.smtpPass.trim().length > 0
+      ? payload.smtpPass.trim()
+      : (existing?.smtpPass ?? null);
+
+  const values = {
+    ownerUid,
+    clinicName: payload.clinicName.trim() || DOCTOR_PROFILE.clinicName,
+    doctorName: payload.doctorName.trim() || DOCTOR_PROFILE.name,
+    doctorCredentials: payload.doctorCredentials.trim() || DOCTOR_PROFILE.credentials,
+    doctorSpecialty: payload.doctorSpecialty.trim() || DOCTOR_PROFILE.specialty,
+    doctorLicenseNumber: payload.doctorLicenseNumber.trim(),
+    clinicCity: payload.clinicCity.trim() || DOCTOR_PROFILE.city,
+    clinics: finalClinics,
+    smtpHost: payload.smtpHost?.trim() || null,
+    smtpPort: Number(payload.smtpPort) || 587,
+    smtpSecure: Boolean(payload.smtpSecure),
+    smtpUser: payload.smtpUser?.trim() || null,
+    smtpPass: nextSmtpPass,
+    smtpFrom: payload.smtpFrom?.trim() || null,
+    updatedAt: new Date(),
+  };
+
+  if (existing) {
+    await db.update(clinicSettings).set(values).where(eq(clinicSettings.id, existing.id));
+  } else {
+    await db.insert(clinicSettings).values(values);
+  }
+
+  return await getAdminClinicSettings(ownerUid);
+}
+
 export async function getClinicWorklist(ownerUid: string) {
   try {
-    const [patientRows, visitRows, rxRows, certRows, docRows, templateRows] = await Promise.all([
-      db.select().from(patients).where(eq(patients.ownerUid, ownerUid)).orderBy(desc(patients.createdAt)),
-      db.select().from(visits).where(eq(visits.ownerUid, ownerUid)).orderBy(desc(visits.visitDate)),
-      db.select().from(prescriptions).where(eq(prescriptions.ownerUid, ownerUid)).orderBy(desc(prescriptions.createdAt)),
-      db
-        .select()
-        .from(medicalCertificates)
-        .where(eq(medicalCertificates.ownerUid, ownerUid))
-        .orderBy(desc(medicalCertificates.issuedAt)),
-      db
-        .select()
-        .from(scannedDocuments)
-        .where(eq(scannedDocuments.ownerUid, ownerUid))
-        .orderBy(desc(scannedDocuments.uploadedAt)),
-      db.select().from(rxTemplates).where(eq(rxTemplates.ownerUid, ownerUid)).orderBy(rxTemplates.name),
-    ]);
+    const [patientRows, visitRows, rxRows, certRows, docRows, templateRows, reminderRows] =
+      await Promise.all([
+        db.select().from(patients).where(eq(patients.ownerUid, ownerUid)).orderBy(desc(patients.createdAt)),
+        db.select().from(visits).where(eq(visits.ownerUid, ownerUid)).orderBy(desc(visits.visitDate)),
+        db.select().from(prescriptions).where(eq(prescriptions.ownerUid, ownerUid)).orderBy(desc(prescriptions.createdAt)),
+        db
+          .select()
+          .from(medicalCertificates)
+          .where(eq(medicalCertificates.ownerUid, ownerUid))
+          .orderBy(desc(medicalCertificates.issuedAt)),
+        db
+          .select()
+          .from(scannedDocuments)
+          .where(eq(scannedDocuments.ownerUid, ownerUid))
+          .orderBy(desc(scannedDocuments.uploadedAt)),
+        db.select().from(rxTemplates).where(eq(rxTemplates.ownerUid, ownerUid)).orderBy(rxTemplates.name),
+        db
+          .select()
+          .from(emailReminders)
+          .where(eq(emailReminders.ownerUid, ownerUid))
+          .orderBy(asc(emailReminders.scheduledSendDate), desc(emailReminders.id)),
+      ]);
 
     return {
       patients: patientRows,
@@ -503,6 +730,7 @@ export async function getClinicWorklist(ownerUid: string) {
       certificates: certRows,
       documents: docRows,
       rxTemplates: templateRows,
+      emailReminders: reminderRows,
     };
   } catch (error) {
     console.error('Failed to load clinic worklist:', error);
@@ -812,6 +1040,7 @@ export async function updateVisitClinicalNotes(
     diagnosis: string | null;
     icd10: string | null;
     doctorAdvice: string | null;
+    nextAppointmentDate: string | null;
   }>,
 ) {
   try {
@@ -943,6 +1172,45 @@ export async function savePrescription(
   }
 }
 
+export async function updatePrescription(
+  ownerUid: string,
+  prescriptionId: number,
+  payload: {
+    diagnosis?: string;
+    otherInstructions?: string;
+    items: PrescriptionLineItem[];
+  },
+) {
+  try {
+    const updated = await db
+      .update(prescriptions)
+      .set({
+        diagnosis: payload.diagnosis || null,
+        otherInstructions: payload.otherInstructions || null,
+        items: payload.items,
+      })
+      .where(and(eq(prescriptions.id, prescriptionId), eq(prescriptions.ownerUid, ownerUid)))
+      .returning();
+    if (updated.length === 0) {
+      throw new Error('Prescription not found.');
+    }
+    return updated[0];
+  } catch (error) {
+    console.error('Failed to update prescription:', error);
+    throw new Error('Failed to update prescription.', { cause: error });
+  }
+}
+
+export async function deletePrescription(ownerUid: string, prescriptionId: number) {
+  const deleted = await db
+    .delete(prescriptions)
+    .where(and(eq(prescriptions.id, prescriptionId), eq(prescriptions.ownerUid, ownerUid)))
+    .returning({ id: prescriptions.id });
+  if (deleted.length === 0) {
+    throw new Error('Prescription not found.');
+  }
+}
+
 export async function createRxTemplate(
   ownerUid: string,
   payload: {
@@ -1045,6 +1313,51 @@ export async function issueMedicalCertificate(
   } catch (error) {
     console.error('Failed to issue medical certificate:', error);
     throw new Error('Failed to issue medical certificate.', { cause: error });
+  }
+}
+
+export async function updateMedicalCertificate(
+  ownerUid: string,
+  certificateId: number,
+  payload: {
+    templateType: string;
+    diagnosis?: string;
+    recommendation?: string;
+    bodyText: string;
+  },
+) {
+  try {
+    const updated = await db
+      .update(medicalCertificates)
+      .set({
+        templateType: payload.templateType,
+        diagnosis: payload.diagnosis || null,
+        recommendation: payload.recommendation || null,
+        bodyText: payload.bodyText,
+      })
+      .where(
+        and(eq(medicalCertificates.id, certificateId), eq(medicalCertificates.ownerUid, ownerUid)),
+      )
+      .returning();
+    if (updated.length === 0) {
+      throw new Error('Medical certificate not found.');
+    }
+    return updated[0];
+  } catch (error) {
+    console.error('Failed to update medical certificate:', error);
+    throw new Error('Failed to update medical certificate.', { cause: error });
+  }
+}
+
+export async function deleteMedicalCertificate(ownerUid: string, certificateId: number) {
+  const deleted = await db
+    .delete(medicalCertificates)
+    .where(
+      and(eq(medicalCertificates.id, certificateId), eq(medicalCertificates.ownerUid, ownerUid)),
+    )
+    .returning({ id: medicalCertificates.id });
+  if (deleted.length === 0) {
+    throw new Error('Medical certificate not found.');
   }
 }
 
@@ -1557,3 +1870,375 @@ export async function dispenseMedicine(
     throw new Error(msg, { cause: error });
   }
 }
+
+export async function dispenseMedicineBatch(
+  ownerUid: string,
+  payload: {
+    patientId?: number | null;
+    visitId?: number | null;
+    patientName: string;
+    dispensedBy: string;
+    items: Array<{
+      medicineId: number;
+      quantity: number;
+      instructions?: string;
+    }>;
+  },
+) {
+  try {
+    return await db.transaction(async (tx) => {
+      const createdRecords = [];
+
+      for (const item of payload.items) {
+        const medRows = await tx
+          .select()
+          .from(medicines)
+          .where(and(eq(medicines.id, item.medicineId), eq(medicines.ownerUid, ownerUid)));
+
+        if (medRows.length === 0) {
+          throw new Error(`Medicine #${item.medicineId} not found.`);
+        }
+        const med = medRows[0];
+
+        const batches = await tx
+          .select()
+          .from(medicineBatches)
+          .where(and(eq(medicineBatches.medicineId, med.id), eq(medicineBatches.ownerUid, ownerUid)));
+
+        const plan = planFefoDeduction(
+          batches.map((b) => ({
+            id: b.id,
+            batchNumber: b.batchNumber,
+            quantityRemaining: b.quantityRemaining,
+            expiryDate: b.expiryDate,
+          })),
+          item.quantity,
+        );
+
+        if (plan.shortfall > 0) {
+          throw new Error(
+            `Insufficient non-expired stock for ${med.name}. Available: ${plan.totalDeducted}.`,
+          );
+        }
+
+        for (const step of plan.deductions) {
+          await tx
+            .update(medicineBatches)
+            .set({ quantityRemaining: step.remainingAfter })
+            .where(and(eq(medicineBatches.id, step.batchId), eq(medicineBatches.ownerUid, ownerUid)));
+
+          const rec = await tx
+            .insert(dispenseRecords)
+            .values({
+              ownerUid,
+              patientId: payload.patientId ?? null,
+              visitId: payload.visitId ?? null,
+              patientName: payload.patientName.trim(),
+              medicineId: med.id,
+              medicineName: med.name,
+              batchId: step.batchId,
+              batchNumber: step.batchNumber,
+              quantity: step.deductedQty,
+              instructions: item.instructions?.trim() || null,
+              dispensedBy: payload.dispensedBy,
+            })
+            .returning();
+
+          createdRecords.push(rec[0]);
+
+          await tx.insert(inventoryAudits).values({
+            ownerUid,
+            medicineId: med.id,
+            batchId: step.batchId,
+            actionType: 'DISPENSE',
+            quantityChange: -step.deductedQty,
+            previousQty: step.remainingAfter + step.deductedQty,
+            newQty: step.remainingAfter,
+            notes: `Dispensed to ${payload.patientName.trim()}`,
+            performedBy: payload.dispensedBy,
+          });
+        }
+      }
+
+      return createdRecords;
+    });
+  } catch (error) {
+    console.error('Failed to batch dispense medicine:', error);
+    const msg = error instanceof Error ? error.message : 'Failed to dispense medicines.';
+    throw new Error(msg, { cause: error });
+  }
+}
+
+export async function upsertEmailReminder(
+  ownerUid: string,
+  payload: {
+    patientId: number;
+    visitId?: number | null;
+    recipientEmail: string;
+    clinicLocation?: string | null;
+    appointmentDate: string;
+    scheduledSendDate?: string | null;
+    chiefComplaints?: string | null;
+    doctorNote?: string | null;
+    status?: string;
+  },
+) {
+  const foundPatients = await db
+    .select()
+    .from(patients)
+    .where(and(eq(patients.id, payload.patientId), eq(patients.ownerUid, ownerUid)))
+    .limit(1);
+
+  if (foundPatients.length === 0) {
+    throw new Error('Patient record not found.');
+  }
+
+  const patient = foundPatients[0];
+  const patientName = `${patient.firstName} ${patient.lastName}`.trim();
+  const recipientEmail = payload.recipientEmail.trim();
+  const appointmentDate = payload.appointmentDate.trim();
+  const scheduledSendDate =
+    payload.scheduledSendDate?.trim() || computeDefaultReminderSendDate(appointmentDate, 1) || appointmentDate;
+  const clinicLocation = payload.clinicLocation?.trim() || 'Main Clinic — Doc Al Clinics';
+  const chiefComplaints = payload.chiefComplaints?.trim() || null;
+  const doctorNote = payload.doctorNote?.trim() || null;
+
+  const clinicProfile = await getPublicClinicProfile(ownerUid);
+  const built = buildAppointmentReminderEmail({
+    patientName,
+    appointmentDate,
+    clinicLocation,
+    chiefComplaints,
+    doctorNote,
+    clinicProfile,
+  });
+
+  if (payload.visitId) {
+    await db
+      .update(visits)
+      .set({ nextAppointmentDate: appointmentDate })
+      .where(and(eq(visits.id, payload.visitId), eq(visits.ownerUid, ownerUid)));
+  }
+
+  if (!patient.email && recipientEmail) {
+    await db
+      .update(patients)
+      .set({ email: recipientEmail })
+      .where(and(eq(patients.id, patient.id), eq(patients.ownerUid, ownerUid)));
+  }
+
+  if (payload.visitId) {
+    const existing = await db
+      .select()
+      .from(emailReminders)
+      .where(
+        and(
+          eq(emailReminders.ownerUid, ownerUid),
+          eq(emailReminders.visitId, payload.visitId),
+        ),
+      )
+      .limit(1);
+
+    if (existing.length > 0 && existing[0].status !== 'Sent') {
+      const updated = await db
+        .update(emailReminders)
+        .set({
+          patientName,
+          recipientEmail,
+          clinicLocation,
+          appointmentDate,
+          scheduledSendDate,
+          chiefComplaints,
+          doctorNote,
+          subject: built.subject,
+          status: payload.status || 'Scheduled',
+          errorMessage: null,
+          updatedAt: new Date(),
+        })
+        .where(eq(emailReminders.id, existing[0].id))
+        .returning();
+      return updated[0];
+    }
+  }
+
+  const inserted = await db
+    .insert(emailReminders)
+    .values({
+      ownerUid,
+      patientId: patient.id,
+      visitId: payload.visitId ?? null,
+      patientName,
+      recipientEmail,
+      clinicLocation,
+      appointmentDate,
+      scheduledSendDate,
+      chiefComplaints,
+      doctorNote,
+      subject: built.subject,
+      status: payload.status || 'Scheduled',
+    })
+    .returning();
+
+  return inserted[0];
+}
+
+export async function updateEmailReminder(
+  ownerUid: string,
+  reminderId: number,
+  updates: {
+    recipientEmail?: string;
+    clinicLocation?: string;
+    appointmentDate?: string;
+    scheduledSendDate?: string;
+    chiefComplaints?: string | null;
+    doctorNote?: string | null;
+    status?: string;
+  },
+) {
+  const existingRows = await db
+    .select()
+    .from(emailReminders)
+    .where(and(eq(emailReminders.id, reminderId), eq(emailReminders.ownerUid, ownerUid)))
+    .limit(1);
+
+  if (existingRows.length === 0) {
+    throw new Error('Email reminder not found.');
+  }
+  const current = existingRows[0];
+
+  const appointmentDate = updates.appointmentDate?.trim() || current.appointmentDate;
+  const scheduledSendDate =
+    updates.scheduledSendDate?.trim() ||
+    current.scheduledSendDate ||
+    computeDefaultReminderSendDate(appointmentDate, 1);
+  const clinicLocation = updates.clinicLocation?.trim() || current.clinicLocation;
+  const chiefComplaints =
+    updates.chiefComplaints !== undefined
+      ? updates.chiefComplaints?.trim() || null
+      : current.chiefComplaints;
+  const doctorNote =
+    updates.doctorNote !== undefined ? updates.doctorNote?.trim() || null : current.doctorNote;
+  const recipientEmail = updates.recipientEmail?.trim() || current.recipientEmail;
+  const status = updates.status?.trim() || current.status;
+
+  const clinicProfile = await getPublicClinicProfile(ownerUid);
+  const built = buildAppointmentReminderEmail({
+    patientName: current.patientName,
+    appointmentDate,
+    clinicLocation,
+    chiefComplaints,
+    doctorNote,
+    clinicProfile,
+  });
+
+  if (current.visitId && updates.appointmentDate) {
+    await db
+      .update(visits)
+      .set({ nextAppointmentDate: appointmentDate })
+      .where(and(eq(visits.id, current.visitId), eq(visits.ownerUid, ownerUid)));
+  }
+
+  const updated = await db
+    .update(emailReminders)
+    .set({
+      recipientEmail,
+      clinicLocation,
+      appointmentDate,
+      scheduledSendDate,
+      chiefComplaints,
+      doctorNote,
+      subject: built.subject,
+      status,
+      errorMessage: status === 'Scheduled' ? null : current.errorMessage,
+      updatedAt: new Date(),
+    })
+    .where(and(eq(emailReminders.id, reminderId), eq(emailReminders.ownerUid, ownerUid)))
+    .returning();
+
+  return updated[0];
+}
+
+export async function sendEmailReminderById(ownerUid: string, reminderId: number) {
+  const existingRows = await db
+    .select()
+    .from(emailReminders)
+    .where(and(eq(emailReminders.id, reminderId), eq(emailReminders.ownerUid, ownerUid)))
+    .limit(1);
+
+  if (existingRows.length === 0) {
+    throw new Error('Email reminder not found.');
+  }
+
+  const reminder = existingRows[0];
+  const [smtpConfig, clinicProfile] = await Promise.all([
+    getEffectiveSmtpOverride(ownerUid),
+    getPublicClinicProfile(ownerUid),
+  ]);
+  const delivery = await sendAppointmentReminderViaSmtp({
+    recipientEmail: reminder.recipientEmail,
+    patientName: reminder.patientName,
+    appointmentDate: reminder.appointmentDate,
+    clinicLocation: reminder.clinicLocation,
+    chiefComplaints: reminder.chiefComplaints,
+    doctorNote: reminder.doctorNote,
+    smtpConfig,
+    clinicProfile,
+  });
+
+  const nextStatus = delivery.sent ? 'Sent' : 'Failed';
+  const updated = await db
+    .update(emailReminders)
+    .set({
+      subject: delivery.subject,
+      status: nextStatus,
+      sentAt: delivery.sent ? new Date() : reminder.sentAt,
+      errorMessage: delivery.sent ? null : delivery.errorMessage || 'Email delivery failed.',
+      updatedAt: new Date(),
+    })
+    .where(eq(emailReminders.id, reminder.id))
+    .returning();
+
+  return {
+    reminder: updated[0],
+    sent: delivery.sent,
+    configured: delivery.configured,
+    errorMessage: delivery.errorMessage ?? null,
+  };
+}
+
+export async function deleteEmailReminder(ownerUid: string, reminderId: number) {
+  const deleted = await db
+    .delete(emailReminders)
+    .where(and(eq(emailReminders.id, reminderId), eq(emailReminders.ownerUid, ownerUid)))
+    .returning({ id: emailReminders.id });
+
+  if (deleted.length === 0) {
+    throw new Error('Email reminder not found.');
+  }
+}
+
+export async function processDueEmailReminders(): Promise<number> {
+  const todayStr = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Manila',
+  }).format(new Date());
+
+  const dueRows = await db
+    .select()
+    .from(emailReminders)
+    .where(
+      and(
+        eq(emailReminders.status, 'Scheduled'),
+        lte(emailReminders.scheduledSendDate, todayStr),
+      ),
+    );
+
+  let sentCount = 0;
+  for (const row of dueRows) {
+    const smtpConfig = await getEffectiveSmtpOverride(row.ownerUid);
+    if (!getSmtpStatus(smtpConfig).configured) continue;
+    const res = await sendEmailReminderById(row.ownerUid, row.id);
+    if (res.sent) sentCount += 1;
+  }
+  return sentCount;
+}
+

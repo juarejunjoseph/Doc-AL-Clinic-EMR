@@ -1,7 +1,9 @@
 export const DOCTOR_PROFILE = {
+  clinicName: 'Doc AL Clinics',
   name: 'Dr. Aldin L. Inocencio',
   credentials: 'MD, FPCP',
   specialty: 'Internal Medicine',
+  licenseNumber: '',
   city: 'Roxas City, Capiz',
   portraitUrl: '/src/assets/images/dr_aldin_official_portrait_1798515236000.jpg',
   clinics: [

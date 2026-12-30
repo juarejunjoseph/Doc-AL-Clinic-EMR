@@ -1,14 +1,17 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  CalendarClock,
   Camera,
   Eye,
   FileBadge2,
   FilePlus2,
   FolderOpen,
+  Mail,
   Pencil,
   Pill,
   Plus,
+  Printer,
   Save,
   ShieldCheck,
   Trash2,
@@ -16,9 +19,9 @@ import {
 } from 'lucide-react';
 import { BLOOD_TYPES, DOCUMENT_TYPES, DOCTOR_PROFILE, HMO_PROVIDERS } from '../constants/clinic.ts';
 import type {
+  ActiveDispenseTarget,
+  ClinicPublicProfile,
   MedicalCertificateRecord,
-  MedicineBatchRecord,
-  MedicineRecord,
   PatientRecord,
   PrescriptionRecord,
   RxTemplateRecord,
@@ -28,11 +31,15 @@ import type {
 import {
   calculateAgeFromBirthday,
   calculateBmi,
+  computeDefaultReminderSendDate,
+  findClinicBranchDetails,
+  formatAppointmentDateHuman,
   formatVisitFolderType,
   formatVisitOrdinal,
 } from '../utils/clinicLogic.ts';
 import { authFetch } from '../lib/authClient.ts';
 import { fileToCompactDataUrl } from '../lib/fileUtils.ts';
+import { DocAlLogo } from './DocAlLogo.tsx';
 import { PrescriptionModal } from './PrescriptionModal.tsx';
 import { MedCertModal } from './MedCertModal.tsx';
 import { DocumentViewerModal } from './DocumentViewerModal.tsx';
@@ -45,9 +52,9 @@ interface PatientEmrViewProps {
   certificates: MedicalCertificateRecord[];
   documents: ScannedDocumentRecord[];
   rxTemplates: RxTemplateRecord[];
-  medicines: MedicineRecord[];
-  batches: MedicineBatchRecord[];
+  clinicProfile?: ClinicPublicProfile | null;
   onSelectVisit: (visitId: number) => void;
+  onOpenDispense: (target: ActiveDispenseTarget) => void;
   onBack: () => void;
   onRefresh: () => Promise<void>;
 }
@@ -60,14 +67,24 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
   certificates,
   documents,
   rxTemplates,
-  medicines,
-  batches,
+  clinicProfile = null,
   onSelectVisit,
+  onOpenDispense,
   onBack,
   onRefresh,
 }) => {
   // Currently opened Visit Folder modal (null = showing organized Patient Profile & Visits Folder list)
   const [openFolderVisitId, setOpenFolderVisitId] = useState<number | null>(null);
+  const [showNotesPrintPreview, setShowNotesPrintPreview] = useState(false);
+
+  const activeClinics =
+    clinicProfile?.clinics && clinicProfile.clinics.length > 0
+      ? clinicProfile.clinics
+      : DOCTOR_PROFILE.clinics;
+  const doctorName = clinicProfile?.doctorName || DOCTOR_PROFILE.name;
+  const doctorCredentials = clinicProfile?.doctorCredentials || DOCTOR_PROFILE.credentials;
+  const doctorSpecialty = clinicProfile?.doctorSpecialty || DOCTOR_PROFILE.specialty;
+  const doctorLicense = clinicProfile?.doctorLicenseNumber || DOCTOR_PROFILE.licenseNumber;
 
   // Edit / Delete Patient Pop-up Modals
   const [showEditPatientModal, setShowEditPatientModal] = useState(false);
@@ -100,7 +117,7 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
   // Follow-up Check-up Pop-up Form state
   const [showFollowUpModal, setShowFollowUpModal] = useState(false);
   const [fuClinicLocation, setFuClinicLocation] = useState<string>(
-    visit.clinicLocation || DOCTOR_PROFILE.clinics[0].name,
+    visit.clinicLocation || activeClinics[0]?.name || DOCTOR_PROFILE.clinics[0].name,
   );
   const [fuChiefComplaints, setFuChiefComplaints] = useState('Follow-up Check-up');
   const [fuTemp, setFuTemp] = useState('');
@@ -124,8 +141,18 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
     visit.physicalExamination ?? '',
   );
   const [diagnosis, setDiagnosis] = useState(visit.diagnosis ?? '');
-  const [icd10, setIcd10] = useState(visit.icd10 ?? '');
   const [doctorAdvice, setDoctorAdvice] = useState(visit.doctorAdvice ?? '');
+  const [nextAppointmentDate, setNextAppointmentDate] = useState(visit.nextAppointmentDate ?? '');
+
+  // Next Appointment & Email Reminder Pop-up Prompt (triggered on Save Chart)
+  const [showApptReminderModal, setShowApptReminderModal] = useState(false);
+  const [promptApptDate, setPromptApptDate] = useState('');
+  const [promptReminderEnabled, setPromptReminderEnabled] = useState(true);
+  const [promptSendDate, setPromptSendDate] = useState('');
+  const [promptRecipientEmail, setPromptRecipientEmail] = useState(patient.email ?? '');
+  const [promptChiefComplaints, setPromptChiefComplaints] = useState('');
+  const [promptDoctorNote, setPromptDoctorNote] = useState('');
+  const [isSavingReminder, setIsSavingReminder] = useState(false);
 
   // Sort visits oldest -> newest so Initial Visit is 1st Visit, Follow-up Check-up is 2nd Visit, etc.
   const chronologicalVisits = useMemo(() => {
@@ -153,11 +180,12 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
     setPersonalSocialHistory(activeVisit.personalSocialHistory ?? '');
     setPhysicalExamination(activeVisit.physicalExamination ?? '');
     setDiagnosis(activeVisit.diagnosis ?? '');
-    setIcd10(activeVisit.icd10 ?? '');
     setDoctorAdvice(activeVisit.doctorAdvice ?? '');
+    setNextAppointmentDate(activeVisit.nextAppointmentDate ?? '');
     setSaveNotice(null);
     setErrorMsg(null);
-  }, [activeVisit]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeVisit.id]);
 
   const [isSavingNotes, setIsSavingNotes] = useState(false);
   const [isCreatingFollowUp, setIsCreatingFollowUp] = useState(false);
@@ -167,22 +195,27 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
   const [showRxModal, setShowRxModal] = useState(false);
   const [activeRx, setActiveRx] = useState<PrescriptionRecord | null>(null);
   const [showCertModal, setShowCertModal] = useState(false);
+  const [activeCert, setActiveCert] = useState<MedicalCertificateRecord | null>(null);
+  const [confirmDeleteIssued, setConfirmDeleteIssued] = useState<{
+    kind: 'rx' | 'cert';
+    id: number;
+    label: string;
+  } | null>(null);
+  const [isDeletingIssued, setIsDeletingIssued] = useState(false);
   const [viewingDoc, setViewingDoc] = useState<ScannedDocumentRecord | null>(null);
 
   const [uploadDocType, setUploadDocType] = useState<string>(DOCUMENT_TYPES[0]);
   const [isUploadingDoc, setIsUploadingDoc] = useState(false);
   const [docScope, setDocScope] = useState<'visit' | 'all'>('visit');
 
-  const [showDispenseBox, setShowDispenseBox] = useState(false);
-  const [dispenseMedId, setDispenseMedId] = useState<string>('');
-  const [dispenseQty, setDispenseQty] = useState<string>('1');
-  const [dispenseInstr, setDispenseInstr] = useState<string>('');
-  const [isDispensing, setIsDispensing] = useState(false);
-
   const age = useMemo(() => calculateAgeFromBirthday(patient.birthday), [patient.birthday]);
   const bmi = useMemo(
     () => calculateBmi(activeVisit.heightCm, activeVisit.weightKg),
     [activeVisit.heightCm, activeVisit.weightKg],
+  );
+  const activeClinicBranch = useMemo(
+    () => findClinicBranchDetails(activeVisit.clinicLocation, clinicProfile?.clinics),
+    [activeVisit.clinicLocation, clinicProfile?.clinics],
   );
 
   const activeVisitIndex = chronologicalVisits.findIndex((v) => v.id === activeVisit.id);
@@ -204,18 +237,9 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
     return documents.filter((d) => d.visitId === activeVisit.id || d.visitId === null);
   }, [documents, docScope, activeVisit.id]);
 
-  const medStockMap = useMemo(() => {
-    const map = new Map<number, number>();
-    for (const b of batches) {
-      map.set(b.medicineId, (map.get(b.medicineId) ?? 0) + b.quantityRemaining);
-    }
-    return map;
-  }, [batches]);
-
   const openVisitFolder = (visitId: number) => {
     onSelectVisit(visitId);
     setOpenFolderVisitId(visitId);
-    setShowDispenseBox(false);
     setDocScope('visit');
     setSaveNotice(null);
     setErrorMsg(null);
@@ -310,7 +334,7 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
   };
 
   const openNewFollowUpForm = () => {
-    setFuClinicLocation(visit.clinicLocation || DOCTOR_PROFILE.clinics[0].name);
+    setFuClinicLocation(visit.clinicLocation || activeClinics[0]?.name || DOCTOR_PROFILE.clinics[0].name);
     setFuChiefComplaints('Follow-up Check-up');
     setFuTemp('');
     setFuSystolic('');
@@ -323,7 +347,20 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
     setShowFollowUpModal(true);
   };
 
-  const handleSaveNotes = async (nextStatus?: string) => {
+  const openAppointmentReminderPrompt = () => {
+    const initialApptDate = nextAppointmentDate.trim();
+    setPromptApptDate(initialApptDate);
+    setPromptSendDate(
+      initialApptDate ? computeDefaultReminderSendDate(initialApptDate, 1) : '',
+    );
+    setPromptRecipientEmail(patient.email ?? '');
+    setPromptChiefComplaints(chiefComplaints.trim() || 'Follow-up Internal Medicine Consultation');
+    setPromptDoctorNote(doctorAdvice.trim());
+    setPromptReminderEnabled(Boolean(patient.email?.trim() || initialApptDate));
+    setShowApptReminderModal(true);
+  };
+
+  const handleSaveNotes = async (nextStatus?: string, openReminderPrompt: boolean = false) => {
     setIsSavingNotes(true);
     setSaveNotice(null);
     setErrorMsg(null);
@@ -340,8 +377,8 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
           personalSocialHistory,
           physicalExamination,
           diagnosis,
-          icd10,
           doctorAdvice,
+          nextAppointmentDate: nextAppointmentDate.trim() || null,
         }),
       });
       const data = await res.json();
@@ -349,10 +386,99 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
       setStatus(targetStatus);
       await onRefresh();
       setSaveNotice('Clinical chart saved.');
+      if (openReminderPrompt) {
+        openAppointmentReminderPrompt();
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to save clinical notes.');
     } finally {
       setIsSavingNotes(false);
+    }
+  };
+
+  const handleConfirmAppointmentReminder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setIsSavingReminder(true);
+    try {
+      const cleanApptDate = promptApptDate.trim();
+      if (cleanApptDate !== nextAppointmentDate.trim()) {
+        const visitRes = await authFetch(`/api/visits/${activeVisit.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            nextAppointmentDate: cleanApptDate || null,
+          }),
+        });
+        if (!visitRes.ok) {
+          const visitData = await visitRes.json();
+          throw new Error(visitData.error || 'Failed to update next appointment date.');
+        }
+        setNextAppointmentDate(cleanApptDate);
+      }
+
+      if (promptReminderEnabled) {
+        if (!cleanApptDate) {
+          throw new Error('Please choose the Next Appointment Date.');
+        }
+        if (!promptRecipientEmail.trim()) {
+          throw new Error('Please enter the patient email address for the reminder.');
+        }
+        const remRes = await authFetch('/api/email-reminders', {
+          method: 'POST',
+          body: JSON.stringify({
+            patientId: patient.id,
+            visitId: activeVisit.id,
+            recipientEmail: promptRecipientEmail.trim(),
+            clinicLocation: activeVisit.clinicLocation,
+            appointmentDate: cleanApptDate,
+            scheduledSendDate:
+              promptSendDate.trim() || computeDefaultReminderSendDate(cleanApptDate, 1),
+            chiefComplaints: promptChiefComplaints.trim() || null,
+            doctorNote: promptDoctorNote.trim() || null,
+          }),
+        });
+        const remData = await remRes.json();
+        if (!remRes.ok) throw new Error(remData.error || 'Failed to schedule email reminder.');
+        await onRefresh();
+        setSaveNotice(
+          `Clinical chart saved & email reminder scheduled for ${remData.reminder?.scheduledSendDate || promptSendDate}.`,
+        );
+      } else {
+        await onRefresh();
+        setSaveNotice(
+          cleanApptDate
+            ? `Next appointment saved for ${formatAppointmentDateHuman(cleanApptDate)}.`
+            : 'Clinical chart saved.',
+        );
+      }
+
+      setShowApptReminderModal(false);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to save appointment reminder.');
+    } finally {
+      setIsSavingReminder(false);
+    }
+  };
+
+  const handleConfirmDeleteIssued = async () => {
+    if (!confirmDeleteIssued) return;
+    setIsDeletingIssued(true);
+    setErrorMsg(null);
+    try {
+      const url =
+        confirmDeleteIssued.kind === 'rx'
+          ? `/api/prescriptions/${confirmDeleteIssued.id}`
+          : `/api/certificates/${confirmDeleteIssued.id}`;
+      const res = await authFetch(url, { method: 'DELETE' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to delete document.');
+      await onRefresh();
+      setConfirmDeleteIssued(null);
+      setSaveNotice(`${confirmDeleteIssued.label} deleted.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to delete document.');
+    } finally {
+      setIsDeletingIssued(false);
     }
   };
 
@@ -433,38 +559,6 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
       throw new Error(data.error || 'Failed to delete document record.');
     }
     await onRefresh();
-  };
-
-  const handleDispenseSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!dispenseMedId) return;
-    setIsDispensing(true);
-    setErrorMsg(null);
-    setSaveNotice(null);
-    try {
-      const res = await authFetch('/api/inventory/dispense', {
-        method: 'POST',
-        body: JSON.stringify({
-          patientId: patient.id,
-          visitId: activeVisit.id,
-          patientName: `${patient.firstName} ${patient.lastName}`,
-          medicineId: Number(dispenseMedId),
-          quantity: Number(dispenseQty),
-          instructions: dispenseInstr,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to dispense medicine.');
-      await onRefresh();
-      setShowDispenseBox(false);
-      setDispenseQty('1');
-      setDispenseInstr('');
-      setSaveNotice('Medicine dispensed and stock updated.');
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Dispense failed.');
-    } finally {
-      setIsDispensing(false);
-    }
   };
 
   const screeningFlags: string[] = [];
@@ -592,7 +686,7 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
               Clinical Folder — Visit Records ({chronologicalVisits.length})
             </h2>
             <p className="text-xs text-slate-600">
-              Click any visit record to open its notes, Reseta, Medical Certificate, Dispense Medicine, and scanned documents.
+              Click any visit record to open its notes, Prescription, Medical Certificate, Dispense Medicine, and scanned documents.
             </p>
           </div>
           <button
@@ -717,7 +811,7 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
                     onChange={(e) => setFuClinicLocation(e.target.value)}
                     className="w-full px-2.5 py-2 text-sm border border-slate-300 bg-white"
                   >
-                    {DOCTOR_PROFILE.clinics.map((loc) => (
+                    {activeClinics.map((loc) => (
                       <option key={loc.id} value={loc.name}>
                         {loc.name}
                       </option>
@@ -919,16 +1013,19 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
                     setActiveRx(null);
                     setShowRxModal(true);
                   }}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-[#0B3B8C] hover:bg-[#082d6b] text-white cursor-pointer"
+                  className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-[#0B3B8C] hover:bg-[#082d6b] text-white cursor-pointer"
                 >
                   <FilePlus2 className="w-4 h-4" />
-                  <span>New Prescription (Reseta)</span>
+                  <span>New Prescription</span>
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => setShowCertModal(true)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-[#0077C8] hover:bg-[#0B3B8C] text-white cursor-pointer"
+                  onClick={() => {
+                    setActiveCert(null);
+                    setShowCertModal(true);
+                  }}
+                  className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-[#0077C8] hover:bg-[#0B3B8C] text-white cursor-pointer"
                 >
                   <FileBadge2 className="w-4 h-4" />
                   <span>Medical Certificate</span>
@@ -936,8 +1033,19 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => setShowDispenseBox((v) => !v)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-white text-[#0B3B8C] border border-[#0B3B8C] hover:bg-blue-50 cursor-pointer"
+                  onClick={() => {
+                    setOpenFolderVisitId(null);
+                    onOpenDispense({
+                      patientId: patient.id,
+                      visitId: activeVisit.id,
+                      patientName: `${patient.firstName} ${patient.lastName}`,
+                      mrn: patient.mrn,
+                      visitCode: activeVisit.visitCode,
+                      clinicLocation: activeVisit.clinicLocation,
+                      prescriptions: visitPrescriptions,
+                    });
+                  }}
+                  className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-white text-[#0B3B8C] border border-[#0B3B8C] hover:bg-blue-50 cursor-pointer"
                 >
                   <Pill className="w-4 h-4" />
                   <span>Dispense Medicine</span>
@@ -998,86 +1106,32 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
                 </div>
               )}
 
-              {/* Dispense Medicine Box Inside This Visit Folder */}
-              {showDispenseBox && (
-                <form
-                  onSubmit={handleDispenseSubmit}
-                  className="bg-blue-50/40 border border-[#0B3B8C] p-4 grid grid-cols-1 md:grid-cols-12 gap-3 items-end"
-                >
-                  <div className="md:col-span-5">
-                    <label htmlFor="emr-dispense-med" className="block text-xs font-bold text-slate-700 mb-1">
-                      Select Medicine from Clinic Stock
-                    </label>
-                    <select
-                      id="emr-dispense-med"
-                      required
-                      value={dispenseMedId}
-                      onChange={(e) => setDispenseMedId(e.target.value)}
-                      className="w-full px-2.5 py-2 text-sm border border-slate-300 bg-white"
-                    >
-                      <option value="">Choose medicine...</option>
-                      {medicines.map((m) => (
-                        <option key={m.id} value={String(m.id)}>
-                          {m.name} (Stock: {medStockMap.get(m.id) ?? 0} {m.unit})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="md:col-span-2">
-                    <label htmlFor="emr-dispense-qty" className="block text-xs font-bold text-slate-700 mb-1">
-                      Quantity
-                    </label>
-                    <input
-                      id="emr-dispense-qty"
-                      type="number"
-                      min={1}
-                      required
-                      value={dispenseQty}
-                      onChange={(e) => setDispenseQty(e.target.value)}
-                      className="w-full px-2.5 py-2 text-sm border border-slate-300 bg-white font-mono-num"
-                    />
-                  </div>
-                  <div className="md:col-span-3">
-                    <label htmlFor="emr-dispense-instr" className="block text-xs font-bold text-slate-700 mb-1">
-                      Instructions
-                    </label>
-                    <input
-                      id="emr-dispense-instr"
-                      type="text"
-                      value={dispenseInstr}
-                      onChange={(e) => setDispenseInstr(e.target.value)}
-                      placeholder="e.g., 1 tab 2x a day"
-                      className="w-full px-2.5 py-2 text-sm border border-slate-300 bg-white"
-                    />
-                  </div>
-                  <div className="md:col-span-2">
-                    <button
-                      type="submit"
-                      disabled={isDispensing}
-                      className="w-full py-2 px-3 text-sm font-bold bg-[#0B3B8C] text-white hover:bg-[#082d6b] cursor-pointer"
-                    >
-                      {isDispensing ? 'Saving...' : 'Dispense'}
-                    </button>
-                  </div>
-                </form>
-              )}
-
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
                 {/* Left: Visit Clinical Notes */}
                 <div className="lg:col-span-6 border border-slate-200 p-4 space-y-3 bg-white">
-                  <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
                     <h3 className="text-sm font-bold text-[#0B3B8C]">
                       Clinical Consultation Notes
                     </h3>
-                    <button
-                      type="button"
-                      disabled={isSavingNotes}
-                      onClick={() => handleSaveNotes()}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold bg-[#0B3B8C] hover:bg-[#082d6b] text-white cursor-pointer"
-                    >
-                      <Save className="w-3.5 h-3.5" />
-                      <span>{isSavingNotes ? 'Saving...' : 'Save Chart'}</span>
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowNotesPrintPreview(true)}
+                        className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold border border-[#0B3B8C] bg-white text-[#0B3B8C] hover:bg-blue-50 cursor-pointer"
+                      >
+                        <Printer className="w-3.5 h-3.5" />
+                        <span>Print Notes</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isSavingNotes}
+                        onClick={() => handleSaveNotes(undefined, true)}
+                        className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold bg-[#0B3B8C] hover:bg-[#082d6b] text-white cursor-pointer"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        <span>{isSavingNotes ? 'Saving...' : 'Save Chart'}</span>
+                      </button>
+                    </div>
                   </div>
 
                   <div className="space-y-2.5">
@@ -1161,32 +1215,17 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
                       />
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                      <div className="sm:col-span-2">
-                        <label htmlFor="emr-diag" className="block text-xs font-bold text-[#0B3B8C] mb-1">
-                          Diagnosis
-                        </label>
-                        <textarea
-                          id="emr-diag"
-                          rows={2}
-                          value={diagnosis}
-                          onChange={(e) => setDiagnosis(e.target.value)}
-                          className="w-full px-2.5 py-1.5 text-sm border border-slate-300 bg-white"
-                        />
-                      </div>
-                      <div>
-                        <label htmlFor="emr-icd10" className="block text-xs font-bold text-[#0B3B8C] mb-1">
-                          ICD-10
-                        </label>
-                        <input
-                          id="emr-icd10"
-                          type="text"
-                          value={icd10}
-                          onChange={(e) => setIcd10(e.target.value)}
-                          placeholder="e.g., N39.0"
-                          className="w-full px-2.5 py-1.5 text-sm border border-slate-300 bg-white font-mono-num"
-                        />
-                      </div>
+                    <div>
+                      <label htmlFor="emr-diag" className="block text-xs font-bold text-[#0B3B8C] mb-1">
+                        Diagnosis
+                      </label>
+                      <textarea
+                        id="emr-diag"
+                        rows={2}
+                        value={diagnosis}
+                        onChange={(e) => setDiagnosis(e.target.value)}
+                        className="w-full px-2.5 py-1.5 text-sm border border-slate-300 bg-white"
+                      />
                     </div>
 
                     <div>
@@ -1199,6 +1238,20 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
                         value={doctorAdvice}
                         onChange={(e) => setDoctorAdvice(e.target.value)}
                         className="w-full px-2.5 py-1.5 text-sm border border-slate-300 bg-white"
+                      />
+                    </div>
+
+                    <div className="border-t border-slate-200 pt-2.5">
+                      <label htmlFor="emr-next-appt" className="flex items-center gap-1.5 text-xs font-bold text-[#0B3B8C] mb-1">
+                        <CalendarClock className="w-3.5 h-3.5" />
+                        <span>Next Appointment Date (Follow-up Check-up)</span>
+                      </label>
+                      <input
+                        id="emr-next-appt"
+                        type="date"
+                        value={nextAppointmentDate}
+                        onChange={(e) => setNextAppointmentDate(e.target.value)}
+                        className="w-full sm:w-64 px-2.5 py-1.5 text-sm border border-slate-300 bg-white font-mono-num"
                       />
                     </div>
                   </div>
@@ -1230,7 +1283,7 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
                             {visitPrescriptions.map((rx) => (
                               <tr key={`rx-${rx.id}`}>
                                 <td className="py-2 px-2.5 font-bold text-[#0B3B8C]">
-                                  Reseta ({rx.items.length} meds)
+                                  Prescription ({rx.items.length} meds)
                                 </td>
                                 <td className="py-2 px-2.5 text-slate-700">
                                   {rx.diagnosis || 'General Prescription'}
@@ -1238,7 +1291,7 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
                                 <td className="py-2 px-2.5 font-mono-num text-slate-600">
                                   {new Date(rx.createdAt).toLocaleTimeString('en-PH')}
                                 </td>
-                                <td className="py-2 px-2.5 text-right">
+                                <td className="py-2 px-2.5 text-right whitespace-nowrap space-x-1.5">
                                   <button
                                     type="button"
                                     onClick={() => {
@@ -1248,6 +1301,20 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
                                     className="px-2.5 py-1 text-xs font-bold bg-[#0B3B8C] text-white cursor-pointer"
                                   >
                                     Open / Print
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label={`Delete Prescription ${rx.id}`}
+                                    onClick={() =>
+                                      setConfirmDeleteIssued({
+                                        kind: 'rx',
+                                        id: rx.id,
+                                        label: `Prescription (${rx.items.length} meds)`,
+                                      })
+                                    }
+                                    className="px-2 py-1 text-xs font-bold border border-red-300 text-red-700 hover:bg-red-50 cursor-pointer"
+                                  >
+                                    Delete
                                   </button>
                                 </td>
                               </tr>
@@ -1261,13 +1328,30 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
                                 <td className="py-2 px-2.5 font-mono-num text-slate-600">
                                   {new Date(cert.issuedAt).toLocaleDateString('en-PH')}
                                 </td>
-                                <td className="py-2 px-2.5 text-right">
+                                <td className="py-2 px-2.5 text-right whitespace-nowrap space-x-1.5">
                                   <button
                                     type="button"
-                                    onClick={() => setShowCertModal(true)}
+                                    onClick={() => {
+                                      setActiveCert(cert);
+                                      setShowCertModal(true);
+                                    }}
                                     className="px-2.5 py-1 text-xs font-bold bg-[#0077C8] text-white cursor-pointer"
                                   >
-                                    New / Print
+                                    Open / Print
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label={`Delete ${cert.templateType} ${cert.id}`}
+                                    onClick={() =>
+                                      setConfirmDeleteIssued({
+                                        kind: 'cert',
+                                        id: cert.id,
+                                        label: cert.templateType,
+                                      })
+                                    }
+                                    className="px-2 py-1 text-xs font-bold border border-red-300 text-red-700 hover:bg-red-50 cursor-pointer"
+                                  >
+                                    Delete
                                   </button>
                                 </td>
                               </tr>
@@ -1399,6 +1483,7 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
           patient={patient}
           visit={activeVisit}
           templates={rxTemplates}
+          clinicProfile={clinicProfile}
           existingPrescription={activeRx}
           onClose={() => setShowRxModal(false)}
           onSaved={onRefresh}
@@ -1409,9 +1494,417 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
         <MedCertModal
           patient={patient}
           visit={activeVisit}
-          onClose={() => setShowCertModal(false)}
+          clinicProfile={clinicProfile}
+          existingCertificate={activeCert}
+          onClose={() => {
+            setShowCertModal(false);
+            setActiveCert(null);
+          }}
           onIssued={onRefresh}
         />
+      )}
+
+      {/* Printable Clinical Consultation Notes Modal */}
+      {showNotesPrintPreview && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Clinical Consultation Notes Print Preview"
+          className="fixed inset-0 z-[65] bg-slate-900/60 flex items-center justify-center p-3 sm:p-5 overflow-y-auto"
+        >
+          <div className="bg-white border border-slate-300 w-full max-w-4xl max-h-[92vh] flex flex-col">
+            <div className="no-print flex items-center justify-between px-5 py-3.5 bg-[#0B3B8C] text-white">
+              <h2 className="text-lg font-bold">Clinical Consultation Notes — Print Preview</h2>
+              <button
+                type="button"
+                aria-label="Close consultation notes preview"
+                onClick={() => setShowNotesPrintPreview(false)}
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center hover:bg-white/15 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 sm:p-6 bg-slate-100">
+              <div className="print-sheet max-w-3xl mx-auto bg-white border border-slate-300 p-6 sm:p-8 shadow-sm space-y-5">
+                <div className="border-b-2 border-[#0B3B8C] pb-4 flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+                  <DocAlLogo compact />
+                  <div className="sm:text-right max-w-sm">
+                    <p className="font-bold text-[#0B3B8C] text-base">
+                      {doctorName}{doctorCredentials ? `, ${doctorCredentials}` : ''}
+                    </p>
+                    <p className="text-[#0077C8] font-semibold text-sm">{doctorSpecialty}</p>
+                    <p className="text-[11px] font-semibold text-slate-700 mt-1">
+                      {activeClinicBranch.name}
+                    </p>
+                    <p className="text-[10px] text-slate-600 leading-snug">
+                      {activeClinicBranch.address}
+                    </p>
+                    <p className="text-[10px] text-slate-600 leading-snug">
+                      Schedule: {activeClinicBranch.schedule}
+                    </p>
+                  </div>
+                </div>
+
+                <h3 className="text-center text-lg font-bold text-slate-900 uppercase tracking-wide">
+                  Clinical Consultation Notes
+                </h3>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-slate-50 border border-slate-200 p-3 text-xs">
+                  <div>
+                    <span className="text-slate-500 block">Patient Name</span>
+                    <span className="font-bold text-slate-900">
+                      {patient.firstName} {patient.lastName}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">Age / Gender</span>
+                    <span className="font-semibold text-slate-900">
+                      {age.label} / {patient.gender}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">Patient No. / Visit</span>
+                    <span className="font-mono-num font-bold text-[#0B3B8C]">
+                      {patient.mrn} · {activeVisit.visitCode}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">Consultation Date</span>
+                    <span className="font-mono-num font-semibold text-slate-900">
+                      {new Date(activeVisit.visitDate).toLocaleDateString('en-PH', {
+                        year: 'numeric',
+                        month: 'short',
+                        day: 'numeric',
+                      })}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Vitals Summary */}
+                <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 text-center border border-slate-200 p-2 text-xs">
+                  <div>
+                    <span className="text-[10px] text-slate-500 block">Temp</span>
+                    <span className="font-mono-num font-bold">
+                      {activeVisit.temperature ? `${activeVisit.temperature}°C` : '—'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] text-slate-500 block">BP</span>
+                    <span className="font-mono-num font-bold">
+                      {activeVisit.systolicBp && activeVisit.diastolicBp
+                        ? `${activeVisit.systolicBp}/${activeVisit.diastolicBp}`
+                        : '—'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] text-slate-500 block">Pulse</span>
+                    <span className="font-mono-num font-bold">{activeVisit.pulseRate || '—'}</span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] text-slate-500 block">RR</span>
+                    <span className="font-mono-num font-bold">{activeVisit.respiratoryRate || '—'}</span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] text-slate-500 block">Ht / Wt</span>
+                    <span className="font-mono-num font-bold">
+                      {activeVisit.heightCm || '—'}/{activeVisit.weightKg || '—'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] text-slate-500 block">BMI</span>
+                    <span className="font-mono-num font-bold">{bmi}</span>
+                  </div>
+                </div>
+
+                <div className="space-y-3 text-sm text-slate-900">
+                  <div>
+                    <p className="text-xs font-bold uppercase text-[#0B3B8C]">Chief Complaints</p>
+                    <p className="whitespace-pre-wrap mt-0.5">{chiefComplaints || '—'}</p>
+                  </div>
+                  <div>
+                    <p className="text-xs font-bold uppercase text-[#0B3B8C]">History of Present Illness</p>
+                    <p className="whitespace-pre-wrap mt-0.5">{presentIllness || '—'}</p>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <p className="text-xs font-bold uppercase text-[#0B3B8C]">Past Medical / Surgical History</p>
+                      <p className="whitespace-pre-wrap mt-0.5">{pastMedicalHistory || '—'}</p>
+                    </div>
+                    <div>
+                      <p className="text-xs font-bold uppercase text-[#0B3B8C]">Family History</p>
+                      <p className="whitespace-pre-wrap mt-0.5">{familyHistory || '—'}</p>
+                    </div>
+                  </div>
+                  <div>
+                    <p className="text-xs font-bold uppercase text-[#0B3B8C]">Personal / Social / OB / Sexual History</p>
+                    <p className="whitespace-pre-wrap mt-0.5">{personalSocialHistory || '—'}</p>
+                  </div>
+                  <div>
+                    <p className="text-xs font-bold uppercase text-[#0B3B8C]">Physical Examination</p>
+                    <p className="whitespace-pre-wrap mt-0.5">{physicalExamination || '—'}</p>
+                  </div>
+                  <div className="border-t border-slate-200 pt-2">
+                    <p className="text-xs font-bold uppercase text-[#0B3B8C]">Diagnosis / Assessment</p>
+                    <p className="whitespace-pre-wrap font-semibold mt-0.5">{diagnosis || '—'}</p>
+                  </div>
+                  <div>
+                    <p className="text-xs font-bold uppercase text-[#0B3B8C]">Remarks / Plan &amp; Advice</p>
+                    <p className="whitespace-pre-wrap mt-0.5">{doctorAdvice || '—'}</p>
+                  </div>
+                  {nextAppointmentDate && (
+                    <div>
+                      <p className="text-xs font-bold uppercase text-[#0B3B8C]">Next Appointment</p>
+                      <p className="font-semibold mt-0.5">{formatAppointmentDateHuman(nextAppointmentDate)}</p>
+                    </div>
+                  )}
+                </div>
+
+                {/* Signatory Block with License Number */}
+                <div className="pt-8 flex justify-end">
+                  <div className="text-right border-t border-slate-400 pt-2 min-w-60">
+                    <p className="font-bold text-slate-900">
+                      {doctorName}{doctorCredentials ? `, ${doctorCredentials}` : ''}
+                    </p>
+                    <p className="text-xs text-slate-600">Attending Physician · {doctorSpecialty}</p>
+                    <p className="font-mono-num text-xs text-slate-700 mt-0.5">
+                      License No.: {doctorLicense || '________________'}
+                    </p>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="no-print px-5 py-3.5 bg-slate-100 border-t border-slate-300 flex justify-end gap-3">
+              <button
+                type="button"
+                onClick={() => setShowNotesPrintPreview(false)}
+                className="min-h-[44px] px-4 py-2 text-sm font-semibold border border-slate-300 bg-white text-slate-700 cursor-pointer"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="min-h-[44px] inline-flex items-center gap-2 px-5 py-2 text-sm font-bold bg-[#0B3B8C] text-white hover:bg-[#082d6b] cursor-pointer"
+              >
+                <Printer className="w-4 h-4" />
+                <span>Print Consultation Notes</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Pop-up Modal: Confirm Delete Issued Prescription / Certificate */}
+      {confirmDeleteIssued && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-[70] bg-slate-900/60 flex items-center justify-center p-4"
+        >
+          <div className="bg-white border-2 border-red-600 w-full max-w-md p-5 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <h2 className="text-base font-bold text-red-700">Delete Issued Document</h2>
+              <button
+                type="button"
+                aria-label="Close delete confirmation"
+                onClick={() => setConfirmDeleteIssued(null)}
+                className="p-1 text-slate-500 hover:text-slate-900 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-sm text-slate-700">
+              Remove <span className="font-bold text-slate-900">{confirmDeleteIssued.label}</span> from this visit record?
+            </p>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteIssued(null)}
+                className="px-4 py-2 text-xs font-semibold border border-slate-300 bg-white cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isDeletingIssued}
+                onClick={handleConfirmDeleteIssued}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold bg-red-600 hover:bg-red-700 text-white cursor-pointer disabled:opacity-60"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{isDeletingIssued ? 'Deleting...' : 'Confirm Delete'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Pop-up Alert Modal: Set Next Appointment Date & Schedule Email Reminder */}
+      {showApptReminderModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-[70] bg-slate-900/60 flex items-center justify-center p-4 overflow-y-auto"
+        >
+          <form
+            onSubmit={handleConfirmAppointmentReminder}
+            className="bg-white border-2 border-[#0B3B8C] w-full max-w-xl flex flex-col"
+          >
+            <div className="flex items-center justify-between px-5 py-3.5 bg-[#0B3B8C] text-white">
+              <div className="flex items-center gap-2">
+                <CalendarClock className="w-5 h-5" />
+                <h2 className="text-base font-bold">
+                  Next Appointment Schedule &amp; Email Reminder
+                </h2>
+              </div>
+              <button
+                type="button"
+                aria-label="Close appointment reminder prompt"
+                onClick={() => setShowApptReminderModal(false)}
+                className="p-1 hover:bg-white/15 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <p className="text-xs text-slate-700 bg-blue-50 border border-blue-200 px-3 py-2">
+                Clinical chart for{' '}
+                <span className="font-bold text-[#0B3B8C]">
+                  {patient.firstName} {patient.lastName}
+                </span>{' '}
+                was saved. Enter the next check-up date below to schedule an automatic email reminder before their visit.
+              </p>
+
+              {errorMsg && (
+                <div role="alert" className="border border-red-300 bg-red-50 text-red-800 px-3 py-2 text-xs">
+                  {errorMsg}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="prompt-appt-date" className="block text-xs font-bold text-[#0B3B8C] mb-1">
+                    Next Appointment Date
+                  </label>
+                  <input
+                    id="prompt-appt-date"
+                    type="date"
+                    value={promptApptDate}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setPromptApptDate(val);
+                      if (val) {
+                        setPromptSendDate(computeDefaultReminderSendDate(val, 1));
+                      }
+                    }}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 bg-white font-mono-num"
+                  />
+                </div>
+
+                <div className="flex items-end pb-1.5">
+                  <label className="inline-flex items-center gap-2 text-sm font-bold text-slate-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={promptReminderEnabled}
+                      onChange={(e) => setPromptReminderEnabled(e.target.checked)}
+                      className="w-4 h-4 accent-[#0B3B8C]"
+                    />
+                    <Mail className="w-4 h-4 text-[#0077C8]" />
+                    <span>Enable Email Reminder</span>
+                  </label>
+                </div>
+              </div>
+
+              {promptReminderEnabled && (
+                <div className="border border-slate-200 bg-slate-50 p-4 space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label htmlFor="prompt-send-date" className="block text-xs font-bold text-slate-700 mb-1">
+                        Scheduled Email Send Date (Before Check-up)
+                      </label>
+                      <input
+                        id="prompt-send-date"
+                        type="date"
+                        required
+                        value={promptSendDate}
+                        onChange={(e) => setPromptSendDate(e.target.value)}
+                        className="w-full px-2.5 py-2 text-sm border border-slate-300 bg-white font-mono-num"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="prompt-email" className="block text-xs font-bold text-slate-700 mb-1">
+                        Patient Email Address *
+                      </label>
+                      <input
+                        id="prompt-email"
+                        type="email"
+                        required
+                        value={promptRecipientEmail}
+                        onChange={(e) => setPromptRecipientEmail(e.target.value)}
+                        placeholder="patient@example.com"
+                        className="w-full px-2.5 py-2 text-sm border border-slate-300 bg-white"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label htmlFor="prompt-cc" className="block text-xs font-bold text-slate-700 mb-1">
+                      Reason / Chief Complaint (Included in Email)
+                    </label>
+                    <input
+                      id="prompt-cc"
+                      type="text"
+                      value={promptChiefComplaints}
+                      onChange={(e) => setPromptChiefComplaints(e.target.value)}
+                      placeholder="e.g., Follow-up check-up for BP & laboratory review"
+                      className="w-full px-2.5 py-2 text-sm border border-slate-300 bg-white"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="prompt-note" className="block text-xs font-bold text-slate-700 mb-1">
+                      Doctor&rsquo;s Reminder / Preparation Advice
+                    </label>
+                    <textarea
+                      id="prompt-note"
+                      rows={2}
+                      value={promptDoctorNote}
+                      onChange={(e) => setPromptDoctorNote(e.target.value)}
+                      placeholder="e.g., Please fast for 8–10 hours and bring your home BP monitoring log."
+                      className="w-full px-2.5 py-1.5 text-sm border border-slate-300 bg-white"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 bg-slate-100 border-t border-slate-200 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowApptReminderModal(false)}
+                className="px-4 py-2 text-xs font-semibold border border-slate-300 bg-white text-slate-700 cursor-pointer"
+              >
+                Skip / Close
+              </button>
+              <button
+                type="submit"
+                disabled={isSavingReminder}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold bg-[#0B3B8C] hover:bg-[#082d6b] text-white cursor-pointer disabled:opacity-60"
+              >
+                <Mail className="w-3.5 h-3.5" />
+                <span>
+                  {isSavingReminder
+                    ? 'Saving...'
+                    : promptReminderEnabled
+                      ? 'Save & Schedule Email Reminder'
+                      : 'Save Appointment Date'}
+                </span>
+              </button>
+            </div>
+          </form>
+        </div>
       )}
 
       {viewingDoc && (

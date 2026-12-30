@@ -113,7 +113,7 @@ export const RxTemplatesView: React.FC<RxTemplatesViewProps> = ({ templates, onR
     <div className="max-w-5xl mx-auto space-y-4">
       <div className="bg-white border border-slate-200 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold text-[#0B3B8C]">Prefilled Reseta Templates</h1>
+          <h1 className="text-xl font-bold text-[#0B3B8C]">Prefilled Prescription Templates</h1>
           <p className="text-xs text-slate-600">
             Click any template row to open, edit, update, or delete.
           </p>
@@ -165,7 +165,7 @@ export const RxTemplatesView: React.FC<RxTemplatesViewProps> = ({ templates, onR
             {filteredTemplates.length === 0 ? (
               <tr>
                 <td colSpan={6} className="py-6 text-center text-slate-500">
-                  No Reseta templates found.
+                  No prescription templates found.
                 </td>
               </tr>
             ) : (
@@ -228,7 +228,7 @@ export const RxTemplatesView: React.FC<RxTemplatesViewProps> = ({ templates, onR
           >
             <div className="flex items-center justify-between px-5 py-3.5 bg-[#0B3B8C] text-white">
               <h2 className="text-base font-bold">
-                {editingId === 'new' ? 'New Prefilled Reseta Template' : `Edit Template: ${name}`}
+                {editingId === 'new' ? 'New Prefilled Prescription Template' : `Edit Template: ${name}`}
               </h2>
               <button
                 type="button"

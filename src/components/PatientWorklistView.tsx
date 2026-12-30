@@ -75,7 +75,7 @@ export const PatientWorklistView: React.FC<PatientWorklistViewProps> = ({
   return (
     <div className="max-w-5xl mx-auto space-y-4">
       {/* Header Bar */}
-      <div className="bg-white border border-slate-200 px-5 py-4 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+      <div className="bg-white border border-slate-200 px-4 sm:px-5 py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold text-[#0B3B8C]">Patient List</h1>
           <p className="text-sm text-slate-600 mt-0.5">
@@ -86,7 +86,7 @@ export const PatientWorklistView: React.FC<PatientWorklistViewProps> = ({
           <button
             type="button"
             onClick={onOpenNewRegistration}
-            className="flex items-center gap-2 px-4 py-2 text-sm font-semibold bg-[#0B3B8C] text-white border border-[#0B3B8C] hover:bg-[#082d6b] transition-colors cursor-pointer whitespace-nowrap"
+            className="min-h-[44px] flex items-center gap-2 px-4 py-2.5 text-sm font-semibold bg-[#0B3B8C] text-white border border-[#0B3B8C] hover:bg-[#082d6b] transition-colors cursor-pointer whitespace-nowrap"
           >
             <Plus className="w-4 h-4" />
             <span>Register Patient</span>
@@ -170,13 +170,13 @@ export const PatientWorklistView: React.FC<PatientWorklistViewProps> = ({
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="bg-slate-100 border-b border-slate-300 text-xs font-bold text-slate-700 uppercase tracking-wide">
-                <th className="py-2.5 px-3 whitespace-nowrap">Patient No.</th>
-                <th className="py-2.5 px-3">Patient Name</th>
-                <th className="py-2.5 px-3 whitespace-nowrap">HMO Registered</th>
-                <th className="py-2.5 px-3 whitespace-nowrap">Status</th>
-                <th className="py-2.5 px-3 whitespace-nowrap">Gender / Age</th>
-                <th className="py-2.5 px-3 whitespace-nowrap">Latest Visit</th>
-                <th className="py-2.5 px-3 text-right whitespace-nowrap">Action</th>
+                <th className="py-2.5 px-2.5 lg:px-3 whitespace-nowrap">Patient No.</th>
+                <th className="py-2.5 px-2.5 lg:px-3">Patient Name</th>
+                <th className="py-2.5 px-2.5 lg:px-3 whitespace-nowrap">HMO</th>
+                <th className="py-2.5 px-2.5 lg:px-3 whitespace-nowrap">Status</th>
+                <th className="py-2.5 px-2.5 lg:px-3 whitespace-nowrap">Sex / Age</th>
+                <th className="hidden lg:table-cell py-2.5 px-3 whitespace-nowrap">Latest Visit</th>
+                <th className="py-2.5 px-2.5 lg:px-3 text-right whitespace-nowrap">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 text-sm">
@@ -199,10 +199,10 @@ export const PatientWorklistView: React.FC<PatientWorklistViewProps> = ({
                     key={patient.id}
                     className="hover:bg-blue-50/50 transition-colors"
                   >
-                    <td className="py-2.5 px-3 font-mono-num text-xs font-bold text-[#0B3B8C] whitespace-nowrap">
+                    <td className="py-2.5 px-2.5 lg:px-3 font-mono-num text-xs font-bold text-[#0B3B8C] whitespace-nowrap">
                       {patient.mrn}
                     </td>
-                    <td className="py-2.5 px-3 whitespace-nowrap">
+                    <td className="py-2.5 px-2.5 lg:px-3">
                       <button
                         type="button"
                         onClick={() => onOpenVisit(latestVisit, patient)}
@@ -210,16 +210,21 @@ export const PatientWorklistView: React.FC<PatientWorklistViewProps> = ({
                       >
                         {patient.lastName.toUpperCase()}, {patient.firstName}
                       </button>
+                      <div className="lg:hidden font-mono-num text-[11px] text-slate-500 mt-0.5">
+                        {formattedTime}
+                      </div>
                     </td>
-                    <td className="py-2.5 px-3 whitespace-nowrap">
+                    <td className="py-2.5 px-2.5 lg:px-3">
                       {isHmo ? (
-                        <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0077C8]">
-                          <ShieldCheck className="w-4 h-4 shrink-0" />
+                        <div className="inline-flex items-center gap-1 text-xs font-semibold text-[#0077C8]">
+                          <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
                           <span>{hmoName}</span>
                         </div>
-                      ) : null}
+                      ) : (
+                        <span className="text-xs text-slate-400">—</span>
+                      )}
                     </td>
-                    <td className="py-2.5 px-3 whitespace-nowrap">
+                    <td className="py-2.5 px-2.5 lg:px-3">
                       <span
                         className={`text-xs font-semibold ${
                           latestVisit.status === 'Consultation Completed'
@@ -232,19 +237,19 @@ export const PatientWorklistView: React.FC<PatientWorklistViewProps> = ({
                         {latestVisit.status}
                       </span>
                     </td>
-                    <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap">
+                    <td className="py-2.5 px-2.5 lg:px-3 text-xs sm:text-sm text-slate-700 whitespace-nowrap">
                       {patient.gender} · <span className="font-mono-num">{age.label}</span>
                     </td>
-                    <td className="py-2.5 px-3 font-mono-num text-xs text-slate-600 whitespace-nowrap">
+                    <td className="hidden lg:table-cell py-2.5 px-3 font-mono-num text-xs text-slate-600 whitespace-nowrap">
                       {formattedTime}
                     </td>
-                    <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                    <td className="py-2.5 px-2.5 lg:px-3 text-right whitespace-nowrap">
                       <button
                         type="button"
                         onClick={() => onOpenVisit(latestVisit, patient)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#0B3B8C] text-white hover:bg-[#082d6b] cursor-pointer"
+                        className="min-h-[40px] inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold bg-[#0B3B8C] text-white hover:bg-[#082d6b] cursor-pointer whitespace-nowrap"
                       >
-                        <FileText className="w-3.5 h-3.5" />
+                        <FileText className="w-3.5 h-3.5 shrink-0" />
                         <span>Open Chart</span>
                       </button>
                     </td>

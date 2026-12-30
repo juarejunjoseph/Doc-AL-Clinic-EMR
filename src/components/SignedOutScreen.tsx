@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Lock, ShieldCheck, X } from 'lucide-react';
-import type { ClinicAccountUser } from '../types/clinic.ts';
+import type { ClinicAccountUser, ClinicPublicProfile } from '../types/clinic.ts';
 import { FrontDeskKioskView } from './FrontDeskKioskView.tsx';
 
 interface SignedOutScreenProps {
@@ -8,6 +8,7 @@ interface SignedOutScreenProps {
   notice: string | null;
   initialShowForm?: boolean;
   clinicUid?: string | null;
+  clinicProfile?: ClinicPublicProfile | null;
 }
 
 export const SignedOutScreen: React.FC<SignedOutScreenProps> = ({
@@ -15,6 +16,7 @@ export const SignedOutScreen: React.FC<SignedOutScreenProps> = ({
   notice,
   initialShowForm = false,
   clinicUid = null,
+  clinicProfile = null,
 }) => {
   const [showLoginModal, setShowLoginModal] = useState(false);
   const [needsSetup, setNeedsSetup] = useState(false);
@@ -95,13 +97,13 @@ export const SignedOutScreen: React.FC<SignedOutScreenProps> = ({
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col border-t-4 border-[#0B3B8C]">
       <header className="px-4 sm:px-6 pt-3 pb-1">
-        <div className="max-w-6xl mx-auto flex items-center justify-end">
+        <div className="max-w-4xl mx-auto flex items-center justify-end">
           <button
             type="button"
             onClick={() => setShowLoginModal(true)}
             title="Staff & Doctor Clinic Login"
             aria-label="Doctor and Admin Clinic Login"
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-[#0B3B8C] bg-white text-[#0B3B8C] hover:bg-blue-50 transition-colors cursor-pointer whitespace-nowrap"
+            className="min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold border border-[#0B3B8C] bg-white text-[#0B3B8C] hover:bg-blue-50 transition-colors cursor-pointer whitespace-nowrap"
           >
             <Lock className="w-3.5 h-3.5 shrink-0" />
             <span>Doctor / Staff Login</span>
@@ -109,8 +111,8 @@ export const SignedOutScreen: React.FC<SignedOutScreenProps> = ({
         </div>
       </header>
 
-      <main className="flex-1 px-4 pb-6 pt-2 md:px-8">
-        <div className="max-w-6xl mx-auto">
+      <main className="flex-1 px-3 sm:px-6 pb-8 pt-2">
+        <div className="max-w-4xl mx-auto">
           {notice && (
             <div
               role="alert"
@@ -125,6 +127,7 @@ export const SignedOutScreen: React.FC<SignedOutScreenProps> = ({
             initialShowForm={initialShowForm}
             isPublicMode
             clinicUid={clinicUid}
+            clinicProfile={clinicProfile}
           />
         </div>
       </main>
@@ -142,14 +145,14 @@ export const SignedOutScreen: React.FC<SignedOutScreenProps> = ({
               <div className="flex items-center gap-2 text-[#0B3B8C]">
                 <ShieldCheck className="w-5 h-5" />
                 <h2 className="text-lg font-bold">
-                  {needsSetup ? 'First-Time Admin Setup' : 'Doc AL Clinic Login'}
+                  {needsSetup ? 'First-Time Admin Setup' : `${clinicProfile?.clinicName || 'Doc AL'} Login`}
                 </h2>
               </div>
               <button
                 type="button"
                 aria-label="Close login modal"
                 onClick={() => setShowLoginModal(false)}
-                className="p-1 text-slate-500 hover:text-slate-900 cursor-pointer"
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-500 hover:text-slate-900 cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -236,14 +239,14 @@ export const SignedOutScreen: React.FC<SignedOutScreenProps> = ({
                   <button
                     type="button"
                     onClick={() => setShowLoginModal(false)}
-                    className="px-4 py-2 text-sm font-semibold border border-slate-300 bg-white text-slate-700 cursor-pointer"
+                    className="min-h-[44px] px-4 py-2 text-sm font-semibold border border-slate-300 bg-white text-slate-700 cursor-pointer"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
                     disabled={isSubmitting}
-                    className="px-6 py-2 text-sm font-bold bg-[#0B3B8C] hover:bg-[#082d6b] text-white cursor-pointer disabled:opacity-60"
+                    className="min-h-[44px] px-6 py-2 text-sm font-bold bg-[#0B3B8C] hover:bg-[#082d6b] text-white cursor-pointer disabled:opacity-60"
                   >
                     {isSubmitting
                       ? 'Please wait...'

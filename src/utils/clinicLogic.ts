@@ -1,3 +1,11 @@
+import { DOCTOR_PROFILE } from '../constants/clinic.ts';
+import type {
+  ClinicBranchSetting,
+  ClinicPublicProfile,
+  MedicineRecord,
+  PrescriptionLineItem,
+} from '../types/clinic.ts';
+
 export interface BatchStockItem {
   id: number;
   batchNumber: string;
@@ -354,5 +362,409 @@ export function computeBatchReceiptTotalQty(items: Array<{ quantity: number }>):
     return sum + (Number.isFinite(qty) && qty > 0 ? qty : 0);
   }, 0);
 }
+
+/**
+ * Escapes untrusted user text for safe inclusion in HTML email templates.
+ */
+export function escapeHtml(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+/**
+ * Computes a YYYY-MM-DD reminder send date `daysBefore` (default 1 day) prior to an appointment date.
+ */
+export function computeDefaultReminderSendDate(
+  appointmentDate: string,
+  daysBefore: number = 1,
+): string {
+  if (!appointmentDate || !/^\d{4}-\d{2}-\d{2}$/.test(appointmentDate)) {
+    return '';
+  }
+  const [y, m, d] = appointmentDate.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (Number.isNaN(dt.getTime())) return '';
+  dt.setUTCDate(dt.getUTCDate() - Math.max(0, Math.floor(daysBefore)));
+  const yyyy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(dt.getUTCDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+/**
+ * Formats a YYYY-MM-DD appointment date into a human-friendly clinic date string.
+ */
+export function formatAppointmentDateHuman(dateStr: string): string {
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    return dateStr || '—';
+  }
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (Number.isNaN(dt.getTime())) return dateStr;
+  return new Intl.DateTimeFormat('en-US', {
+    weekday: 'long',
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+    timeZone: 'UTC',
+  }).format(dt);
+}
+
+export interface AppointmentReminderEmailInput {
+  patientName: string;
+  appointmentDate: string;
+  clinicLocation?: string | null;
+  chiefComplaints?: string | null;
+  doctorNote?: string | null;
+  logoUrl?: string;
+  clinicProfile?: Partial<ClinicPublicProfile> | null;
+}
+
+export interface BuiltAppointmentReminderEmail {
+  subject: string;
+  humanAppointmentDate: string;
+  clinicName: string;
+  clinicAddress: string;
+  clinicSchedule: string;
+  reasonText: string;
+  doctorGuidance: string;
+  text: string;
+  html: string;
+}
+
+/**
+ * Resolves a clinic branch name/address/schedule from dynamic clinic profile settings or defaults.
+ */
+export function findClinicBranchDetails(
+  clinicLocation?: string | null,
+  clinicsList?: readonly ClinicBranchSetting[],
+): ClinicBranchSetting {
+  const source: readonly ClinicBranchSetting[] =
+    clinicsList && clinicsList.length > 0 ? clinicsList : DOCTOR_PROFILE.clinics;
+  const query = clinicLocation?.trim().toLowerCase() ?? '';
+  if (query) {
+    const exact = source.find((c) => c.name.trim().toLowerCase() === query);
+    if (exact) return exact;
+    const partial = source.find(
+      (c) =>
+        query.includes(c.id.toLowerCase()) ||
+        c.name.toLowerCase().includes(query) ||
+        query.includes(c.name.toLowerCase()),
+    );
+    if (partial) return partial;
+  }
+  return source[0];
+}
+
+/**
+ * Builds the doctor-authored appointment reminder email (subject, plain-text, and escaped HTML)
+ * featuring the Doc AL logo, personalized greeting, chief complaint/preparation guidance, and
+ * landing-page-style clinic locations & services footer.
+ */
+export function buildAppointmentReminderEmail(
+  input: AppointmentReminderEmailInput,
+): BuiltAppointmentReminderEmail {
+  const patientName = input.patientName.trim() || 'Patient';
+  const humanAppointmentDate = formatAppointmentDateHuman(input.appointmentDate);
+  const doctorName = input.clinicProfile?.doctorName?.trim() || DOCTOR_PROFILE.name;
+  const doctorSpecialty = input.clinicProfile?.doctorSpecialty?.trim() || DOCTOR_PROFILE.specialty;
+  const clinicCity = input.clinicProfile?.clinicCity?.trim() || DOCTOR_PROFILE.city;
+  const clinicsSource: readonly ClinicBranchSetting[] =
+    input.clinicProfile?.clinics && input.clinicProfile.clinics.length > 0
+      ? input.clinicProfile.clinics
+      : DOCTOR_PROFILE.clinics;
+
+  const matchedClinic = findClinicBranchDetails(input.clinicLocation, clinicsSource);
+
+  const clinicName = input.clinicLocation?.trim() || matchedClinic.name;
+  const clinicAddress = matchedClinic.address;
+  const clinicSchedule = matchedClinic.schedule;
+  const reasonText =
+    input.chiefComplaints?.trim() || 'Follow-up Internal Medicine Consultation';
+  const customNote = input.doctorNote?.trim() || '';
+  const standardPrep =
+    'Please bring your previous prescriptions, recent laboratory or imaging results, and any home blood pressure or blood sugar logs so we can review your progress thoroughly.';
+  const doctorGuidance = customNote ? `${customNote} ${standardPrep}` : standardPrep;
+
+  const subject = `Appointment Reminder: Check-up with ${doctorName} on ${humanAppointmentDate}`;
+  const logoUrl = input.logoUrl?.trim() || 'cid:docal-logo';
+
+  const clinicsText = clinicsSource
+    .map((c) => `- ${c.name}\n  ${c.address}\n  Schedule: ${c.schedule}`)
+    .join('\n');
+  const servicesText = DOCTOR_PROFILE.services.map((s) => s.label).join(' · ');
+
+  const text = [
+    'DOC AL CLINICS — Your health is a priority.',
+    '',
+    `Greetings, ${patientName}!`,
+    '',
+    `This is a warm reminder from the clinic of ${doctorName} (${doctorSpecialty}) regarding your upcoming follow-up appointment.`,
+    '',
+    `Scheduled Appointment Date: ${humanAppointmentDate}`,
+    `Clinic Location: ${clinicName} (${clinicAddress})`,
+    `Clinic Hours: ${clinicSchedule}`,
+    `Reason for Visit / Chief Complaint: ${reasonText}`,
+    '',
+    `Doctor's Reminder:`,
+    doctorGuidance,
+    '',
+    'We look forward to seeing you and continuing your care. If you need to reschedule, kindly inform the clinic ahead of time.',
+    '',
+    `Warm regards,`,
+    `${doctorName}`,
+    `${doctorSpecialty}`,
+    '',
+    '----------------------------------------',
+    `${doctorName} — ${doctorSpecialty}`,
+    '',
+    'Clinic Locations & Schedules:',
+    clinicsText,
+    '',
+    `Available Services: ${servicesText}`,
+  ].join('\n');
+
+  const safeName = escapeHtml(patientName);
+  const safeDate = escapeHtml(humanAppointmentDate);
+  const safeClinicName = escapeHtml(clinicName);
+  const safeClinicAddress = escapeHtml(clinicAddress);
+  const safeClinicSchedule = escapeHtml(clinicSchedule);
+  const safeReason = escapeHtml(reasonText);
+  const safeGuidance = escapeHtml(doctorGuidance);
+  const safeLogoUrl = escapeHtml(logoUrl);
+
+  const clinicsHtml = clinicsSource
+    .map(
+      (c) => `
+      <div style="margin-bottom: 10px; padding: 10px 12px; background-color: #ffffff; border: 1px solid #cbd5e1;">
+        <div style="font-size: 13px; font-weight: 700; color: #0B3B8C;">${escapeHtml(c.name)}</div>
+        <div style="font-size: 12px; color: #334155; margin-top: 2px;">${escapeHtml(c.address)}</div>
+        <div style="font-size: 12px; color: #0077C8; font-weight: 600; margin-top: 3px;">${escapeHtml(c.schedule)}</div>
+      </div>`,
+    )
+    .join('');
+
+  const servicesHtml = DOCTOR_PROFILE.services
+    .map(
+      (s) =>
+        `<span style="display:inline-block; margin: 2px 6px 2px 0; padding: 3px 8px; background:#eff6ff; border:1px solid #bfdbfe; color:#0B3B8C; font-size:11px; font-weight:700;">${escapeHtml(s.label)}</span>`,
+    )
+    .join('');
+
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${escapeHtml(subject)}</title>
+</head>
+<body style="margin:0; padding:20px; background-color:#f1f5f9; font-family: Arial, Helvetica, sans-serif; color:#0f172a;">
+  <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="max-width:620px; margin:0 auto; background-color:#ffffff; border:1px solid #cbd5e1;">
+    <tr>
+      <td style="padding:20px 24px; text-align:center; border-bottom:3px solid #0B3B8C; background-color:#ffffff;">
+        <img src="${safeLogoUrl}" alt="Doc AL — Your health is a priority." style="max-height:96px; width:auto; display:inline-block;" />
+      </td>
+    </tr>
+    <tr>
+      <td style="padding:24px;">
+        <p style="margin:0 0 12px 0; font-size:16px; font-weight:700; color:#0B3B8C;">Greetings, ${safeName}!</p>
+        <p style="margin:0 0 16px 0; font-size:14px; line-height:1.6; color:#334155;">
+          This is a friendly medical reminder from the clinic of <strong>${escapeHtml(doctorName)}</strong> (${escapeHtml(doctorSpecialty)}) regarding your upcoming follow-up consultation. Please visit our clinic on your scheduled date below:
+        </p>
+
+        <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="border:1px solid #bfdbfe; background-color:#f8fafc; margin-bottom:18px;">
+          <tr>
+            <td style="padding:14px 16px; border-bottom:1px solid #e2e8f0;">
+              <div style="font-size:11px; text-transform:uppercase; letter-spacing:0.05em; font-weight:700; color:#0077C8;">Scheduled Appointment Date</div>
+              <div style="font-size:16px; font-weight:700; color:#0B3B8C; margin-top:3px;">${safeDate}</div>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:12px 16px; border-bottom:1px solid #e2e8f0;">
+              <div style="font-size:11px; text-transform:uppercase; letter-spacing:0.05em; font-weight:700; color:#64748b;">Clinic Location &amp; Hours</div>
+              <div style="font-size:13px; font-weight:700; color:#0f172a; margin-top:3px;">${safeClinicName}</div>
+              <div style="font-size:12px; color:#475569; margin-top:2px;">${safeClinicAddress}</div>
+              <div style="font-size:12px; color:#0077C8; font-weight:600; margin-top:2px;">${safeClinicSchedule}</div>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:12px 16px;">
+              <div style="font-size:11px; text-transform:uppercase; letter-spacing:0.05em; font-weight:700; color:#64748b;">Reason for Follow-up / Chief Complaint</div>
+              <div style="font-size:13px; font-weight:600; color:#0f172a; margin-top:3px;">${safeReason}</div>
+            </td>
+          </tr>
+        </table>
+
+        <div style="padding:12px 14px; background-color:#eff6ff; border-left:4px solid #0B3B8C; margin-bottom:18px;">
+          <div style="font-size:12px; font-weight:700; color:#0B3B8C; margin-bottom:4px;">Doctor&rsquo;s Preparation Note</div>
+          <div style="font-size:13px; line-height:1.55; color:#1e293b;">${safeGuidance}</div>
+        </div>
+
+        <p style="margin:0 0 16px 0; font-size:13px; line-height:1.6; color:#475569;">
+          Your health and steady recovery remain our priority. If you experience worsening symptoms before your visit or need to adjust your schedule, please reach out or visit the clinic early.
+        </p>
+
+        <p style="margin:0; font-size:14px; font-weight:700; color:#0B3B8C;">${escapeHtml(doctorName)}</p>
+        <p style="margin:2px 0 0 0; font-size:12px; font-weight:600; color:#0077C8;">${escapeHtml(doctorSpecialty)} &middot; ${escapeHtml(clinicCity)}</p>
+      </td>
+    </tr>
+    <tr>
+      <td style="padding:18px 24px; background-color:#f8fafc; border-top:2px solid #cbd5e1;">
+        <div style="font-size:14px; font-weight:700; color:#0B3B8C;">${escapeHtml(doctorName)}</div>
+        <div style="font-size:12px; font-weight:600; color:#0077C8; margin-bottom:12px;">${escapeHtml(doctorSpecialty)}</div>
+
+        <div style="font-size:11px; text-transform:uppercase; letter-spacing:0.05em; font-weight:700; color:#475569; margin-bottom:6px;">Clinic Locations &amp; Schedules</div>
+        ${clinicsHtml}
+
+        <div style="font-size:11px; text-transform:uppercase; letter-spacing:0.05em; font-weight:700; color:#475569; margin:12px 0 6px 0;">Available Services</div>
+        <div>${servicesHtml}</div>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+
+  return {
+    subject,
+    humanAppointmentDate,
+    clinicName,
+    clinicAddress,
+    clinicSchedule,
+    reasonText,
+    doctorGuidance,
+    text,
+    html,
+  };
+}
+
+export const DEFAULT_CLINIC_HOSTNAME = 'draldin-clinic';
+
+/**
+ * Builds the clinic LAN URL from a host label (appending `.local` if missing) and port.
+ */
+export function buildClinicLocalUrl(
+  port: number | string = 3000,
+  hostnameInput: string = DEFAULT_CLINIC_HOSTNAME,
+): string {
+  const cleanHost = (hostnameInput || DEFAULT_CLINIC_HOSTNAME)
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/.*$/, '')
+    .replace(/:\d+$/, '');
+  const localHost = /\.local$/i.test(cleanHost) ? cleanHost : `${cleanHost || DEFAULT_CLINIC_HOSTNAME}.local`;
+  const numericPort = Number(port) || 3000;
+  return numericPort === 80 ? `http://${localHost}` : `http://${localHost}:${numericPort}`;
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === 'localhost' || lower === '127.0.0.1' || lower === '[::1]' || lower === '::1' || lower === '0.0.0.0';
+}
+
+/**
+ * Resolves the shareable base URL for Front Desk QR codes so opening the app via
+ * localhost on the clinic server PC still produces a LAN-reachable `.local` QR URL for iPads/phones.
+ */
+export function resolveClinicShareBaseUrl(
+  browserOrigin: string,
+  configuredAppUrl?: string | null,
+): string {
+  const cleanBrowser = (browserOrigin || '').trim().replace(/\/+$/, '');
+  const cleanConfigured = (configuredAppUrl || '').trim().replace(/\/+$/, '');
+
+  let browserParsed: URL | null = null;
+  if (cleanBrowser) {
+    try {
+      browserParsed = new URL(cleanBrowser);
+    } catch {
+      browserParsed = null;
+    }
+  }
+
+  let configuredParsed: URL | null = null;
+  if (cleanConfigured) {
+    try {
+      const candidate = new URL(cleanConfigured);
+      if (candidate.protocol === 'http:' || candidate.protocol === 'https:') {
+        configuredParsed = candidate;
+      }
+    } catch {
+      configuredParsed = null;
+    }
+  }
+
+  if (browserParsed) {
+    if (
+      isLoopbackHostname(browserParsed.hostname) &&
+      configuredParsed &&
+      !isLoopbackHostname(configuredParsed.hostname)
+    ) {
+      return configuredParsed.origin;
+    }
+    return browserParsed.origin;
+  }
+
+  if (configuredParsed) {
+    return configuredParsed.origin;
+  }
+
+  return buildClinicLocalUrl(3000, DEFAULT_CLINIC_HOSTNAME);
+}
+
+export interface DispenseDraftRow {
+  medicineId: string;
+  prescribedName: string;
+  quantity: string;
+  instructions: string;
+}
+
+/**
+ * Matches doctor-prescribed items against clinic medicine inventory so selecting a Prescription
+ * auto-populates the SAP B1 Dispense table with live stock and editable quantity/instructions.
+ */
+export function matchPrescriptionItemsToInventory(
+  rxItems: PrescriptionLineItem[],
+  inventoryMedicines: Pick<MedicineRecord, 'id' | 'name' | 'genericName'>[],
+): DispenseDraftRow[] {
+  return rxItems.map((item) => {
+    const rawName = (item.medicineName || '').trim();
+    const lowerName = rawName.toLowerCase();
+
+    let matched =
+      item.medicineId && Number.isFinite(Number(item.medicineId))
+        ? inventoryMedicines.find((m) => m.id === Number(item.medicineId))
+        : undefined;
+
+    if (!matched && lowerName) {
+      matched =
+        inventoryMedicines.find((m) => m.name.trim().toLowerCase() === lowerName) ??
+        inventoryMedicines.find((m) => {
+          const medLower = m.name.trim().toLowerCase();
+          const genLower = (m.genericName ?? '').trim().toLowerCase();
+          return (
+            medLower.includes(lowerName) ||
+            lowerName.includes(medLower) ||
+            (genLower.length > 2 && lowerName.includes(genLower))
+          );
+        });
+    }
+
+    const qtyMatch = String(item.quantity ?? '').match(/\d+/);
+    const parsedQty = qtyMatch ? Math.max(1, Number(qtyMatch[0])) : 1;
+
+    return {
+      medicineId: matched ? String(matched.id) : '',
+      prescribedName: rawName,
+      quantity: String(parsedQty),
+      instructions: (item.frequency || '').trim(),
+    };
+  });
+}
+
+
 
 

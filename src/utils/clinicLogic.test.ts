@@ -1,10 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildAppointmentReminderEmail,
+  buildClinicLocalUrl,
   calculateAgeFromBirthday,
   calculateBmi,
   computeBatchReceiptTotalQty,
+  computeDefaultReminderSendDate,
   computeInventoryCountVariance,
+  escapeHtml,
+  findClinicBranchDetails,
+  formatAppointmentDateHuman,
   formatClinicCode,
   formatPatientNumber,
   formatVisitFolderType,
@@ -16,8 +22,10 @@ import {
   getStockStatus,
   groupPatientsWithLatestVisit,
   isAuthorizedDoctorEmail,
+  matchPrescriptionItemsToInventory,
   planFefoDeduction,
-} from './clinicLogic';
+  resolveClinicShareBaseUrl,
+} from './clinicLogic.ts';
 
 test('calculateAgeFromBirthday computes exact years, months, and days', () => {
   const ref = new Date(2026, 11, 28); // Dec 28, 2026
@@ -141,5 +149,85 @@ test('computeInventoryCountVariance and computeBatchReceiptTotalQty compute SAP 
     computeBatchReceiptTotalQty([{ quantity: 30 }, { quantity: 15 }, { quantity: -5 }]),
     45,
   );
+});
+
+test('computeDefaultReminderSendDate schedules reminder cleanly before check-up', () => {
+  assert.equal(computeDefaultReminderSendDate('2027-01-15', 1), '2027-01-14');
+  assert.equal(computeDefaultReminderSendDate('2027-01-01', 1), '2026-12-31');
+  assert.equal(computeDefaultReminderSendDate('2027-01-15', 3), '2027-01-12');
+  assert.equal(computeDefaultReminderSendDate('invalid', 1), '');
+  assert.equal(formatAppointmentDateHuman('2027-01-15'), 'Friday, January 15, 2027');
+});
+
+test('buildAppointmentReminderEmail escapes HTML and includes clinic footer and doctor guidance', () => {
+  assert.equal(escapeHtml('<script>alert("x")</script>'), '&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;');
+  const built = buildAppointmentReminderEmail({
+    patientName: 'Maria <Santos>',
+    appointmentDate: '2027-01-15',
+    clinicLocation: 'Main Clinic — Doc Al Clinics',
+    chiefComplaints: 'Follow-up for BP & Fasting Sugar',
+    doctorNote: 'Please fast 8-10 hours prior to morning blood test.',
+    logoUrl: 'https://clinic.local/assets/aistudio/image_0c7018f8.png',
+  });
+
+  assert.match(built.subject, /Dr\. Aldin L\. Inocencio/);
+  assert.match(built.subject, /January 15, 2027/);
+  assert.ok(!built.html.includes('<script>'));
+  assert.ok(built.html.includes('Maria &lt;Santos&gt;'));
+  assert.ok(built.html.includes('Follow-up for BP &amp; Fasting Sugar'));
+  assert.ok(built.html.includes('Please fast 8-10 hours prior to morning blood test.'));
+  assert.ok(built.html.includes('Main Clinic — Doc Al Clinics'));
+  assert.ok(built.html.includes('Mall Clinic — The Medical City Clinic'));
+  assert.ok(built.html.includes('Medical Certificate Only'));
+  assert.ok(built.text.includes('Greetings, Maria <Santos>!'));
+});
+
+test('buildClinicLocalUrl and resolveClinicShareBaseUrl resolve .local clinic URLs for LAN QR codes', () => {
+  assert.equal(buildClinicLocalUrl(3000, 'draldin-clinic'), 'http://draldin-clinic.local:3000');
+  assert.equal(buildClinicLocalUrl(80, 'draldin-clinic.local'), 'http://draldin-clinic.local');
+  assert.equal(
+    resolveClinicShareBaseUrl('http://localhost:3000', 'http://draldin-clinic.local:3000/'),
+    'http://draldin-clinic.local:3000',
+  );
+  assert.equal(
+    resolveClinicShareBaseUrl('http://127.0.0.1:3000', 'http://draldin-clinic.local'),
+    'http://draldin-clinic.local',
+  );
+  assert.equal(
+    resolveClinicShareBaseUrl('http://draldin-clinic.local:3000', 'http://localhost:3000'),
+    'http://draldin-clinic.local:3000',
+  );
+  assert.equal(
+    resolveClinicShareBaseUrl('https://clinic-preview.example.com', 'http://draldin-clinic.local:3000'),
+    'https://clinic-preview.example.com',
+  );
+});
+
+test('findClinicBranchDetails and matchPrescriptionItemsToInventory map schedules and SAP dispense rows', () => {
+  const customBranches = [
+    { id: 'main', name: 'Main Clinic', address: 'Rizal St', schedule: 'Mon-Sat 9am-3pm' },
+    { id: 'mall', name: 'Mall Clinic', address: 'SM Roxas', schedule: 'Sun 7am-7pm' },
+  ];
+  assert.equal(findClinicBranchDetails('Mall Clinic', customBranches).schedule, 'Sun 7am-7pm');
+  assert.equal(findClinicBranchDetails('Unknown', customBranches).name, 'Main Clinic');
+
+  const inventory = [
+    { id: 10, name: 'Cefixime (Bacticef) 200 mg/tablet', genericName: 'Cefixime' },
+    { id: 11, name: 'Losartan 50 mg/tablet', genericName: 'Losartan Potassium' },
+  ];
+  const rows = matchPrescriptionItemsToInventory(
+    [
+      { medicineName: 'Cefixime 200mg', frequency: '1 tab 2x/day', quantity: '14 tabs' },
+      { medicineName: 'Losartan 50 mg/tablet', frequency: '1 tab OD', quantity: '30', medicineId: 11 },
+      { medicineName: 'Custom Vitamin', frequency: '1 cap OD', quantity: '1 bottle' },
+    ],
+    inventory,
+  );
+  assert.equal(rows[0].medicineId, '10');
+  assert.equal(rows[0].quantity, '14');
+  assert.equal(rows[1].medicineId, '11');
+  assert.equal(rows[1].quantity, '30');
+  assert.equal(rows[2].medicineId, '');
+  assert.equal(rows[2].quantity, '1');
 });
 

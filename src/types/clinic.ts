@@ -68,6 +68,7 @@ export interface VisitRecord {
   diagnosis: string | null;
   icd10: string | null;
   doctorAdvice: string | null;
+  nextAppointmentDate: string | null;
   visitDate: string;
 }
 
@@ -199,6 +200,62 @@ export interface StockReceiptRecord {
   items: StockReceiptItemRecord[];
 }
 
+export interface EmailReminderRecord {
+  id: number;
+  ownerUid: string;
+  patientId: number;
+  visitId: number | null;
+  patientName: string;
+  recipientEmail: string;
+  clinicLocation: string;
+  appointmentDate: string;
+  scheduledSendDate: string;
+  chiefComplaints: string | null;
+  doctorNote: string | null;
+  subject: string;
+  status: 'Scheduled' | 'Sent' | 'Cancelled' | 'Failed' | string;
+  sentAt: string | null;
+  errorMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ClinicBranchSetting {
+  id: string;
+  name: string;
+  address: string;
+  schedule: string;
+}
+
+export interface ClinicPublicProfile {
+  clinicName: string;
+  doctorName: string;
+  doctorCredentials: string;
+  doctorSpecialty: string;
+  doctorLicenseNumber: string;
+  clinicCity: string;
+  clinics: ClinicBranchSetting[];
+}
+
+export interface ClinicAdminSettings extends ClinicPublicProfile {
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+  smtpUser: string;
+  smtpFrom: string;
+  smtpPassConfigured: boolean;
+}
+
+export interface ActiveDispenseTarget {
+  patientId: number;
+  visitId: number;
+  patientName: string;
+  mrn: string;
+  visitCode: string;
+  clinicLocation: string;
+  prescriptions: PrescriptionRecord[];
+}
+
 export interface WorklistPayload {
   patients: PatientRecord[];
   visits: VisitRecord[];
@@ -206,6 +263,7 @@ export interface WorklistPayload {
   certificates: MedicalCertificateRecord[];
   documents: ScannedDocumentRecord[];
   rxTemplates: RxTemplateRecord[];
+  emailReminders: EmailReminderRecord[];
 }
 
 export interface InventoryPayload {

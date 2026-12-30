@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { requireAdmin, requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import { signSessionToken } from './src/lib/localAuth.ts';
 import { resolveSafeUploadPath } from './src/lib/localFiles.ts';
+import { getSmtpStatus, sendTestSmtpEmail } from './src/lib/mailer.ts';
+import { buildClinicLocalUrl, DEFAULT_CLINIC_HOSTNAME } from './src/utils/clinicLogic.ts';
 import {
   authenticateLocalClinicUser,
   createClinicAccount,
@@ -14,25 +16,40 @@ import {
   createMedicineWithOptionalBatch,
   createRxTemplate,
   deleteClinicAccount,
+  deleteEmailReminder,
+  deleteMedicalCertificate,
   deletePatientRecord,
+  deletePrescription,
   deleteRxTemplate,
   deleteScannedDocumentRecord,
   dispenseMedicine,
+  dispenseMedicineBatch,
+  getAdminClinicSettings,
   getClinicWorklist,
+  getEffectiveSmtpOverride,
   getInventoryData,
+  getPublicClinicProfile,
   issueMedicalCertificate,
   listClinicAccounts,
   needsInitialAdminSetup,
   postBatchStockReceipt,
+  processDueEmailReminders,
   receiveMedicineStock,
   recountBatchStock,
   registerPatientAndVisit,
   resolveClinicOwnerUid,
   savePrescription,
   saveScannedDocumentRecord,
+  sendEmailReminderById,
+  updateAdminClinicSettings,
+  updateClinicAccount,
+  updateEmailReminder,
+  updateMedicalCertificate,
   updatePatientDetails,
+  updatePrescription,
   updateRxTemplate,
   updateVisitClinicalNotes,
+  upsertEmailReminder,
 } from './src/db/clinic.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -45,6 +62,34 @@ app.use(express.json({ limit: '15mb' }));
 
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
+});
+
+app.get('/api/clinic/network-info', (_req, res) => {
+  const rawHost = process.env.CLINIC_HOSTNAME?.trim() || DEFAULT_CLINIC_HOSTNAME;
+  const cleanHost = rawHost.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').replace(/:\d+$/, '') || DEFAULT_CLINIC_HOSTNAME;
+  const localDomain = /\.local$/i.test(cleanHost) ? cleanHost : `${cleanHost}.local`;
+  const clinicPort = Number(process.env.CLINIC_PORT) || PORT;
+  const localUrl = buildClinicLocalUrl(clinicPort, cleanHost);
+  const configuredAppUrl = process.env.APP_URL?.trim();
+
+  res.json({
+    hostname: cleanHost.replace(/\.local$/i, ''),
+    localDomain,
+    port: clinicPort,
+    localUrl,
+    appUrl: configuredAppUrl && configuredAppUrl !== 'MY_APP_URL' ? configuredAppUrl.replace(/\/+$/, '') : localUrl,
+  });
+});
+
+app.get('/api/clinic/profile', async (_req, res) => {
+  try {
+    const workspaceUid = await resolveClinicOwnerUid();
+    const profile = await getPublicClinicProfile(workspaceUid);
+    res.json(profile);
+  } catch (error) {
+    console.error('Public clinic profile error:', error);
+    res.status(500).json({ error: 'Unable to load clinic profile.' });
+  }
 });
 
 // Local Authentication Endpoints (No Google Login)
@@ -146,6 +191,28 @@ app.post('/api/admin/users', requireAuth, requireAdmin, async (req, res) => {
   }
 });
 
+app.patch('/api/admin/users/:uid', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+  try {
+    const uid = String(req.params.uid || '').trim();
+    if (!uid) {
+      res.status(400).json({ error: 'User ID required.' });
+      return;
+    }
+    const { email, displayName, role, password } = req.body ?? {};
+    const updated = await updateClinicAccount(uid, req.user!.uid, {
+      email: email !== undefined ? String(email) : undefined,
+      displayName: displayName !== undefined ? String(displayName) : undefined,
+      role: role === 'admin' ? 'admin' : role === 'doctor' ? 'doctor' : undefined,
+      password: password !== undefined ? String(password) : undefined,
+    });
+    res.json({ user: updated });
+  } catch (error: unknown) {
+    console.error('Update account error:', error);
+    const message = error instanceof Error ? error.message : 'Failed to update clinic account.';
+    res.status(400).json({ error: message });
+  }
+});
+
 app.delete('/api/admin/users/:uid', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
   try {
     const uid = String(req.params.uid || '').trim();
@@ -159,6 +226,75 @@ app.delete('/api/admin/users/:uid', requireAuth, requireAdmin, async (req: AuthR
     console.error('Delete account error:', error);
     const message = error instanceof Error ? error.message : 'Failed to delete clinic account.';
     res.status(400).json({ error: message });
+  }
+});
+
+app.get('/api/admin/settings', requireAuth, requireAdmin, async (_req, res) => {
+  try {
+    const workspaceUid = await resolveClinicOwnerUid();
+    const settings = await getAdminClinicSettings(workspaceUid);
+    res.json(settings);
+  } catch (error) {
+    console.error('Load admin settings error:', error);
+    res.status(500).json({ error: 'Failed to load clinic settings.' });
+  }
+});
+
+app.put('/api/admin/settings', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const workspaceUid = await resolveClinicOwnerUid();
+    const body = req.body ?? {};
+    const settings = await updateAdminClinicSettings(workspaceUid, {
+      clinicName: String(body.clinicName || ''),
+      doctorName: String(body.doctorName || ''),
+      doctorCredentials: String(body.doctorCredentials || ''),
+      doctorSpecialty: String(body.doctorSpecialty || ''),
+      doctorLicenseNumber: String(body.doctorLicenseNumber || ''),
+      clinicCity: String(body.clinicCity || ''),
+      clinics: Array.isArray(body.clinics) ? body.clinics : [],
+      smtpHost: body.smtpHost !== undefined ? String(body.smtpHost) : undefined,
+      smtpPort: body.smtpPort !== undefined ? Number(body.smtpPort) : undefined,
+      smtpSecure: body.smtpSecure !== undefined ? Boolean(body.smtpSecure) : undefined,
+      smtpUser: body.smtpUser !== undefined ? String(body.smtpUser) : undefined,
+      smtpPass: body.smtpPass !== undefined ? String(body.smtpPass) : undefined,
+      clearSmtpPass: Boolean(body.clearSmtpPass),
+      smtpFrom: body.smtpFrom !== undefined ? String(body.smtpFrom) : undefined,
+    });
+    res.json(settings);
+  } catch (error: unknown) {
+    console.error('Update admin settings error:', error);
+    const message = error instanceof Error ? error.message : 'Failed to save clinic settings.';
+    res.status(400).json({ error: message });
+  }
+});
+
+app.post('/api/admin/settings/test-smtp', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const workspaceUid = await resolveClinicOwnerUid();
+    const { toEmail } = req.body ?? {};
+    const recipient = String(toEmail || '').trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient)) {
+      res.status(400).json({ error: 'Please enter a valid recipient email address for the test.' });
+      return;
+    }
+    const [smtpConfig, profile] = await Promise.all([
+      getEffectiveSmtpOverride(workspaceUid),
+      getPublicClinicProfile(workspaceUid),
+    ]);
+    const result = await sendTestSmtpEmail({
+      toEmail: recipient,
+      smtpConfig,
+      clinicName: profile.clinicName,
+      doctorName: profile.doctorName,
+    });
+    if (!result.sent) {
+      res.status(400).json({ error: result.errorMessage || 'SMTP test failed.' });
+      return;
+    }
+    res.json({ sent: true });
+  } catch (error: unknown) {
+    console.error('Test SMTP error:', error);
+    res.status(500).json({ error: 'Failed to send test email.' });
   }
 });
 
@@ -341,6 +477,49 @@ app.post('/api/prescriptions', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
+app.put('/api/prescriptions/:prescriptionId', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const workspaceUid = await resolveClinicOwnerUid();
+    const prescriptionId = Number(req.params.prescriptionId);
+    const { diagnosis, otherInstructions, items } = req.body ?? {};
+    if (!Number.isInteger(prescriptionId) || prescriptionId <= 0) {
+      res.status(400).json({ error: 'Invalid prescription ID.' });
+      return;
+    }
+    if (!Array.isArray(items) || items.length === 0) {
+      res.status(400).json({ error: 'Prescription requires at least one medicine item.' });
+      return;
+    }
+    const prescription = await updatePrescription(workspaceUid, prescriptionId, {
+      diagnosis,
+      otherInstructions,
+      items,
+    });
+    res.json({ prescription });
+  } catch (error: unknown) {
+    console.error('Update prescription error:', error);
+    const message = error instanceof Error ? error.message : 'Failed to update prescription';
+    res.status(400).json({ error: message });
+  }
+});
+
+app.delete('/api/prescriptions/:prescriptionId', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const workspaceUid = await resolveClinicOwnerUid();
+    const prescriptionId = Number(req.params.prescriptionId);
+    if (!Number.isInteger(prescriptionId) || prescriptionId <= 0) {
+      res.status(400).json({ error: 'Invalid prescription ID.' });
+      return;
+    }
+    await deletePrescription(workspaceUid, prescriptionId);
+    res.json({ deleted: true });
+  } catch (error: unknown) {
+    console.error('Delete prescription error:', error);
+    const message = error instanceof Error ? error.message : 'Failed to delete prescription';
+    res.status(400).json({ error: message });
+  }
+});
+
 app.post('/api/rx-templates', requireAuth, async (req: AuthRequest, res) => {
   try {
     const workspaceUid = await resolveClinicOwnerUid();
@@ -430,6 +609,50 @@ app.post('/api/certificates', requireAuth, async (req: AuthRequest, res) => {
     console.error('Certificate error:', error);
     const message = error instanceof Error ? error.message : 'Failed to issue medical certificate';
     res.status(500).json({ error: message });
+  }
+});
+
+app.put('/api/certificates/:certificateId', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const workspaceUid = await resolveClinicOwnerUid();
+    const certificateId = Number(req.params.certificateId);
+    const { templateType, diagnosis, recommendation, bodyText } = req.body ?? {};
+    if (!Number.isInteger(certificateId) || certificateId <= 0) {
+      res.status(400).json({ error: 'Invalid certificate ID.' });
+      return;
+    }
+    if (!templateType || !bodyText) {
+      res.status(400).json({ error: 'Missing required certificate details.' });
+      return;
+    }
+    const certificate = await updateMedicalCertificate(workspaceUid, certificateId, {
+      templateType,
+      diagnosis,
+      recommendation,
+      bodyText,
+    });
+    res.json({ certificate });
+  } catch (error: unknown) {
+    console.error('Update certificate error:', error);
+    const message = error instanceof Error ? error.message : 'Failed to update medical certificate';
+    res.status(400).json({ error: message });
+  }
+});
+
+app.delete('/api/certificates/:certificateId', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const workspaceUid = await resolveClinicOwnerUid();
+    const certificateId = Number(req.params.certificateId);
+    if (!Number.isInteger(certificateId) || certificateId <= 0) {
+      res.status(400).json({ error: 'Invalid certificate ID.' });
+      return;
+    }
+    await deleteMedicalCertificate(workspaceUid, certificateId);
+    res.json({ deleted: true });
+  } catch (error: unknown) {
+    console.error('Delete certificate error:', error);
+    const message = error instanceof Error ? error.message : 'Failed to delete medical certificate';
+    res.status(400).json({ error: message });
   }
 });
 
@@ -625,6 +848,165 @@ app.post('/api/inventory/dispense', requireAuth, async (req: AuthRequest, res) =
   }
 });
 
+app.post('/api/inventory/dispense-batch', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const workspaceUid = await resolveClinicOwnerUid();
+    const { patientId, visitId, patientName, items } = req.body ?? {};
+    if (!patientName || !String(patientName).trim()) {
+      res.status(400).json({ error: 'Patient name is required.' });
+      return;
+    }
+    if (!Array.isArray(items) || items.length === 0) {
+      res.status(400).json({ error: 'Please add at least one medicine row to dispense.' });
+      return;
+    }
+
+    const sanitizedItems = items.map((row: Record<string, unknown>) => ({
+      medicineId: Number(row.medicineId),
+      quantity: Number(row.quantity),
+      instructions: row.instructions ? String(row.instructions) : '',
+    }));
+
+    for (const row of sanitizedItems) {
+      if (!row.medicineId || !Number.isFinite(row.quantity) || row.quantity <= 0) {
+        res.status(400).json({
+          error: 'Every medicine row requires a selected inventory medicine and positive quantity.',
+        });
+        return;
+      }
+    }
+
+    const records = await dispenseMedicineBatch(workspaceUid, {
+      patientId: patientId ? Number(patientId) : null,
+      visitId: visitId ? Number(visitId) : null,
+      patientName: String(patientName),
+      dispensedBy: req.user!.displayName || req.user!.email || 'Clinic Staff',
+      items: sanitizedItems,
+    });
+    res.status(201).json({ records });
+  } catch (error: unknown) {
+    console.error('Batch dispense error:', error);
+    const message = error instanceof Error ? error.message : 'Failed to dispense medicines';
+    res.status(400).json({ error: message });
+  }
+});
+
+// Appointment Email Reminders
+app.get('/api/email-reminders/status', requireAuth, async (_req: AuthRequest, res) => {
+  try {
+    const workspaceUid = await resolveClinicOwnerUid();
+    const smtpConfig = await getEffectiveSmtpOverride(workspaceUid);
+    res.json(getSmtpStatus(smtpConfig));
+  } catch {
+    res.json(getSmtpStatus());
+  }
+});
+
+app.post('/api/email-reminders', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const workspaceUid = await resolveClinicOwnerUid();
+    const {
+      patientId,
+      visitId,
+      recipientEmail,
+      clinicLocation,
+      appointmentDate,
+      scheduledSendDate,
+      chiefComplaints,
+      doctorNote,
+      status,
+    } = req.body ?? {};
+
+    if (!patientId || !recipientEmail || !appointmentDate) {
+      res.status(400).json({
+        error: 'Patient, recipient email address, and appointment date are required.',
+      });
+      return;
+    }
+
+    const emailText = String(recipientEmail).trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailText)) {
+      res.status(400).json({ error: 'Please enter a valid patient email address.' });
+      return;
+    }
+
+    const reminder = await upsertEmailReminder(workspaceUid, {
+      patientId: Number(patientId),
+      visitId: visitId ? Number(visitId) : null,
+      recipientEmail: emailText,
+      clinicLocation,
+      appointmentDate: String(appointmentDate),
+      scheduledSendDate,
+      chiefComplaints,
+      doctorNote,
+      status,
+    });
+    res.status(201).json({ reminder });
+  } catch (error: unknown) {
+    console.error('Create email reminder error:', error);
+    const message = error instanceof Error ? error.message : 'Failed to schedule email reminder.';
+    res.status(400).json({ error: message });
+  }
+});
+
+app.patch('/api/email-reminders/:reminderId', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const workspaceUid = await resolveClinicOwnerUid();
+    const reminderId = Number(req.params.reminderId);
+    if (!Number.isInteger(reminderId) || reminderId <= 0) {
+      res.status(400).json({ error: 'Invalid email reminder ID.' });
+      return;
+    }
+
+    const { recipientEmail } = req.body ?? {};
+    if (recipientEmail !== undefined && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(recipientEmail).trim())) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+
+    const reminder = await updateEmailReminder(workspaceUid, reminderId, req.body ?? {});
+    res.json({ reminder });
+  } catch (error: unknown) {
+    console.error('Update email reminder error:', error);
+    const message = error instanceof Error ? error.message : 'Failed to update email reminder.';
+    res.status(400).json({ error: message });
+  }
+});
+
+app.post('/api/email-reminders/:reminderId/send', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const workspaceUid = await resolveClinicOwnerUid();
+    const reminderId = Number(req.params.reminderId);
+    if (!Number.isInteger(reminderId) || reminderId <= 0) {
+      res.status(400).json({ error: 'Invalid email reminder ID.' });
+      return;
+    }
+    const result = await sendEmailReminderById(workspaceUid, reminderId);
+    res.json(result);
+  } catch (error: unknown) {
+    console.error('Send email reminder error:', error);
+    const message = error instanceof Error ? error.message : 'Failed to send email reminder.';
+    res.status(400).json({ error: message });
+  }
+});
+
+app.delete('/api/email-reminders/:reminderId', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const workspaceUid = await resolveClinicOwnerUid();
+    const reminderId = Number(req.params.reminderId);
+    if (!Number.isInteger(reminderId) || reminderId <= 0) {
+      res.status(400).json({ error: 'Invalid email reminder ID.' });
+      return;
+    }
+    await deleteEmailReminder(workspaceUid, reminderId);
+    res.json({ deleted: true });
+  } catch (error: unknown) {
+    console.error('Delete email reminder error:', error);
+    const message = error instanceof Error ? error.message : 'Failed to delete email reminder.';
+    res.status(400).json({ error: message });
+  }
+});
+
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -643,6 +1025,11 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Doc AL Clinic EMR running on http://0.0.0.0:${PORT}`);
+    setInterval(() => {
+      void processDueEmailReminders().catch((err) => {
+        console.error('Email reminder scheduler tick error:', err);
+      });
+    }, 60_000);
   });
 }
 

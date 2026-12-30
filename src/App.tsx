@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { Menu, RefreshCw } from 'lucide-react';
+import { DOCTOR_PROFILE } from './constants/clinic.ts';
 import {
   authFetch,
   clearClinicSession,
@@ -7,7 +8,9 @@ import {
   setClinicSession,
 } from './lib/authClient.ts';
 import type {
+  ActiveDispenseTarget,
   ClinicAccountUser,
+  ClinicPublicProfile,
   InventoryPayload,
   PatientRecord,
   VisitRecord,
@@ -28,11 +31,13 @@ import { RxTemplatesView } from './components/RxTemplatesView.tsx';
 import { InventoryView } from './components/InventoryView.tsx';
 import { DispenseRecordsView } from './components/DispenseRecordsView.tsx';
 import { ClinicDockerView } from './components/ClinicDockerView.tsx';
+import { EmailRemindersView } from './components/EmailRemindersView.tsx';
 
 export default function App() {
   const [user, setUser] = useState<ClinicAccountUser | null>(null);
   const [needsAuth, setNeedsAuth] = useState(true);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [isMenuOpen, setIsMenuOpen] = useState(false);
 
   const initialKioskState = useMemo(() => {
     if (typeof window !== 'undefined') {
@@ -47,6 +52,17 @@ export default function App() {
   const [isStandaloneKiosk, setIsStandaloneKiosk] = useState(initialKioskState.isKioskUrl);
   const [kioskInitialForm, setKioskInitialForm] = useState(initialKioskState.openRegistrationForm);
   const [selectedVisitId, setSelectedVisitId] = useState<number | null>(null);
+  const [activeDispenseTarget, setActiveDispenseTarget] = useState<ActiveDispenseTarget | null>(null);
+
+  const [clinicProfile, setClinicProfile] = useState<ClinicPublicProfile>({
+    clinicName: DOCTOR_PROFILE.clinicName,
+    doctorName: DOCTOR_PROFILE.name,
+    doctorCredentials: DOCTOR_PROFILE.credentials,
+    doctorSpecialty: DOCTOR_PROFILE.specialty,
+    doctorLicenseNumber: DOCTOR_PROFILE.licenseNumber,
+    clinicCity: DOCTOR_PROFILE.city,
+    clinics: DOCTOR_PROFILE.clinics.map((c) => ({ ...c })),
+  });
 
   const [worklist, setWorklist] = useState<WorklistPayload>({
     patients: [],
@@ -55,6 +71,7 @@ export default function App() {
     certificates: [],
     documents: [],
     rxTemplates: [],
+    emailReminders: [],
   });
   const [inventory, setInventory] = useState<InventoryPayload>({
     medicines: [],
@@ -66,7 +83,22 @@ export default function App() {
   const [isLoadingData, setIsLoadingData] = useState(false);
   const [dataError, setDataError] = useState<string | null>(null);
 
+  const loadClinicProfile = useCallback(async () => {
+    try {
+      const res = await fetch('/api/clinic/profile');
+      if (res.ok) {
+        const data = await res.json();
+        if (data.profile) {
+          setClinicProfile(data.profile);
+        }
+      }
+    } catch {
+      // Fallback safely to defaults
+    }
+  }, []);
+
   const loadAllClinicData = useCallback(async () => {
+    void loadClinicProfile();
     if (!getClinicSessionToken()) {
       setNeedsAuth(true);
       return;
@@ -99,7 +131,11 @@ export default function App() {
     } finally {
       setIsLoadingData(false);
     }
-  }, []);
+  }, [loadClinicProfile]);
+
+  useEffect(() => {
+    void loadClinicProfile();
+  }, [loadClinicProfile]);
 
   useEffect(() => {
     if (user && !needsAuth) {
@@ -107,7 +143,6 @@ export default function App() {
     }
   }, [user, needsAuth, loadAllClinicData]);
 
-  // Prevent non-admin users from accessing the admin-only Clinic & Docker view
   useEffect(() => {
     if (user && user.role !== 'admin' && activeSection === 'clinic') {
       setActiveSection('worklist');
@@ -125,6 +160,8 @@ export default function App() {
     clearClinicSession();
     setUser(null);
     setSelectedVisitId(null);
+    setActiveDispenseTarget(null);
+    setIsMenuOpen(false);
     setActiveSection('worklist');
     setNeedsAuth(true);
   };
@@ -163,6 +200,11 @@ export default function App() {
     return alerts;
   }, [inventory.medicines, inventory.batches]);
 
+  const scheduledRemindersCount = useMemo(
+    () => worklist.emailReminders.filter((r) => r.status === 'Scheduled').length,
+    [worklist.emailReminders],
+  );
+
   if (needsAuth || !user) {
     return (
       <SignedOutScreen
@@ -170,19 +212,21 @@ export default function App() {
         notice={authNotice}
         initialShowForm={initialKioskState.openRegistrationForm}
         clinicUid={initialKioskState.clinicUid}
+        clinicProfile={clinicProfile}
       />
     );
   }
 
   if (isStandaloneKiosk && activeSection === 'kiosk') {
     return (
-      <div className="min-h-screen bg-slate-50 p-4 md:p-8">
-        <div className="max-w-6xl mx-auto">
+      <div className="min-h-screen bg-slate-50 p-3 md:p-6">
+        <div className="max-w-4xl mx-auto">
           <FrontDeskKioskView
             existingPatients={worklist.patients}
             initialShowForm={kioskInitialForm}
             isStandaloneKiosk
             clinicUid={user.uid}
+            clinicProfile={clinicProfile}
             onExitKiosk={() => {
               setIsStandaloneKiosk(false);
               setKioskInitialForm(false);
@@ -196,62 +240,83 @@ export default function App() {
   }
 
   const isAdmin = user.role === 'admin';
+  const currentSectionTitle =
+    selectedVisit && selectedPatient
+      ? `${selectedPatient.lastName.toUpperCase()}, ${selectedPatient.firstName}`
+      : activeSection === 'worklist'
+        ? 'Patient List'
+        : activeSection === 'reminders'
+          ? 'Email Reminders'
+          : activeSection === 'kiosk'
+            ? 'Patient Registration'
+            : activeSection === 'templates'
+              ? 'Prefilled Prescriptions'
+              : activeSection === 'inventory'
+                ? 'Medicine Stock Control'
+                : activeSection === 'dispense'
+                  ? 'Dispense Medicine'
+                  : 'Settings';
 
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col lg:flex-row">
+    <div className="min-h-screen bg-slate-50 flex flex-col">
       <Sidebar
+        isOpen={isMenuOpen}
+        onClose={() => setIsMenuOpen(false)}
         activeSection={activeSection}
         onSelectSection={(sec) => {
           if (sec === 'clinic' && !isAdmin) return;
           setSelectedVisitId(null);
+          setActiveDispenseTarget(null);
           setKioskInitialForm(false);
           setActiveSection(sec);
         }}
         userEmail={user.email}
-        userName={user.displayName ?? 'Dr. Aldin L. Inocencio'}
+        userName={user.displayName ?? clinicProfile.doctorName}
         userRole={user.role}
         onSignOut={handleSignOut}
         queueCount={queueWaitingCount}
         lowStockCount={lowStockCount}
+        scheduledRemindersCount={scheduledRemindersCount}
+        clinicProfile={clinicProfile}
       />
 
       <div className="flex-1 flex flex-col min-w-0">
-        {/* Clean Workspace Top Utility Strip */}
-        <header className="no-print bg-white border-b border-slate-200 px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
-          <div className="text-sm font-semibold text-slate-600">
-            <span>Doc AL Clinics</span>
-            <span className="mx-2">/</span>
-            <span className="text-[#0B3B8C] font-bold">
-              {selectedVisit && selectedPatient
-                ? `${selectedPatient.lastName.toUpperCase()}, ${selectedPatient.firstName}`
-                : activeSection === 'worklist'
-                  ? 'Patient List'
-                  : activeSection === 'kiosk'
-                    ? 'Front Desk iPad Kiosk'
-                    : activeSection === 'templates'
-                      ? 'Prefilled Reseta Templates'
-                      : activeSection === 'inventory'
-                        ? 'Medicine Stock Control'
-                        : activeSection === 'dispense'
-                          ? 'Dispense Records'
-                          : 'Clinic & Docker Setup'}
-            </span>
+        {/* Clean Portrait-Ready Top Header with Burger Icon */}
+        <header className="no-print bg-white border-b border-slate-200 px-4 md:px-6 py-2.5 flex items-center justify-between gap-3 sticky top-0 z-30">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              aria-label="Open navigation menu"
+              onClick={() => setIsMenuOpen(true)}
+              className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center bg-[#0B3B8C] hover:bg-[#082d6b] text-white cursor-pointer shrink-0"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-slate-500 truncate">
+                {clinicProfile.clinicName || 'Doc AL Clinics'}
+              </div>
+              <div className="text-sm sm:text-base text-[#0B3B8C] font-bold truncate">
+                {currentSectionTitle}
+              </div>
+            </div>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => void loadAllClinicData()}
               disabled={isLoadingData}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 cursor-pointer"
+              className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 cursor-pointer"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${isLoadingData ? 'animate-spin' : ''}`} />
+              <RefreshCw className={`w-4 h-4 ${isLoadingData ? 'animate-spin' : ''}`} />
               <span>Refresh</span>
             </button>
           </div>
         </header>
 
-        <main className="flex-1 p-4 md:p-5 max-w-7xl w-full mx-auto">
+        <main className="flex-1 p-3 sm:p-4 md:p-6 max-w-6xl w-full mx-auto">
           {dataError && (
             <div role="alert" className="mb-4 border border-red-300 bg-red-50 text-red-800 px-4 py-2.5 text-sm font-medium">
               {dataError}
@@ -273,9 +338,13 @@ export default function App() {
                 (d) => d.patientId === selectedPatient.id,
               )}
               rxTemplates={worklist.rxTemplates}
-              medicines={inventory.medicines}
-              batches={inventory.batches}
+              clinicProfile={clinicProfile}
               onSelectVisit={(visitId) => setSelectedVisitId(visitId)}
+              onOpenDispense={(target) => {
+                setActiveDispenseTarget(target);
+                setSelectedVisitId(null);
+                setActiveSection('dispense');
+              }}
               onBack={() => setSelectedVisitId(null)}
               onRefresh={loadAllClinicData}
             />
@@ -302,11 +371,18 @@ export default function App() {
               existingPatients={worklist.patients}
               initialShowForm={kioskInitialForm}
               clinicUid={user.uid}
+              clinicProfile={clinicProfile}
               onExitKiosk={() => {
                 setKioskInitialForm(false);
                 setActiveSection('worklist');
               }}
               onRegistrationComplete={loadAllClinicData}
+            />
+          ) : activeSection === 'reminders' ? (
+            <EmailRemindersView
+              reminders={worklist.emailReminders}
+              patients={worklist.patients}
+              onRefresh={loadAllClinicData}
             />
           ) : activeSection === 'templates' ? (
             <RxTemplatesView
@@ -327,10 +403,24 @@ export default function App() {
               medicines={inventory.medicines}
               batches={inventory.batches}
               patients={worklist.patients}
+              prescriptions={worklist.prescriptions}
+              clinicProfile={clinicProfile}
+              activeTarget={activeDispenseTarget}
+              onBackToPatient={() => {
+                if (activeDispenseTarget) {
+                  setSelectedVisitId(activeDispenseTarget.visitId);
+                  setActiveDispenseTarget(null);
+                  setActiveSection('worklist');
+                }
+              }}
+              onClearTarget={() => setActiveDispenseTarget(null)}
               onRefresh={loadAllClinicData}
             />
           ) : activeSection === 'clinic' && isAdmin ? (
-            <ClinicDockerView currentUserUid={user.uid} />
+            <ClinicDockerView
+              currentUserUid={user.uid}
+              onProfileUpdated={loadClinicProfile}
+            />
           ) : null}
         </main>
       </div>
