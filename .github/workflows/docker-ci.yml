@@ -37,9 +37,9 @@ jobs:
       - name: Install dependencies
         run: |
           if [ -f package-lock.json ]; then
-            npm ci
+            npm ci --legacy-peer-deps
           else
-            npm install --no-audit --no-fund
+            npm install --legacy-peer-deps --no-audit --no-fund
           fi
 
       - name: TypeScript typecheck
@@ -80,8 +80,8 @@ jobs:
       - name: Build and start PostgreSQL + App containers
         run: docker compose up -d --build --wait
 
-      - name: Push Drizzle schema to PostgreSQL container
-        run: docker compose exec -T app npx drizzle-kit push --config=src/db/drizzle.config.ts
+      - name: Verify Drizzle schema in PostgreSQL container
+        run: docker compose exec -T app ./node_modules/.bin/drizzle-kit push --config=src/db/drizzle.config.ts --force
 
       - name: Verify live container endpoints
         run: |

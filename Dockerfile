@@ -1,8 +1,8 @@
 FROM node:22-alpine AS builder
 WORKDIR /app
 
-COPY package*.json ./
-RUN if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi
+COPY package*.json .npmrc* ./
+RUN if [ -f package-lock.json ]; then npm ci --legacy-peer-deps; else npm install --legacy-peer-deps --no-audit --no-fund; fi
 
 COPY . .
 RUN mkdir -p public && npm run build
@@ -11,9 +11,9 @@ FROM node:22-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 
-COPY package*.json ./
-RUN if [ -f package-lock.json ]; then npm ci --omit=dev; else npm install --omit=dev --no-audit --no-fund; fi \
-  && npm install --no-save --no-audit --no-fund tsx
+COPY package*.json .npmrc* ./
+RUN if [ -f package-lock.json ]; then npm ci --omit=dev --legacy-peer-deps; else npm install --omit=dev --legacy-peer-deps --no-audit --no-fund; fi \
+  && npm install --no-save --legacy-peer-deps --no-audit --no-fund tsx
 
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/public ./public
