@@ -1,7 +1,7 @@
 export const DOCTOR_PROFILE = {
   clinicName: 'Doc AL Clinics',
   name: 'Dr. Aldin L. Inocencio',
-  credentials: 'MD, FPCP',
+  credentials: '',
   specialty: 'Internal Medicine',
   licenseNumber: '',
   city: 'Roxas City, Capiz',

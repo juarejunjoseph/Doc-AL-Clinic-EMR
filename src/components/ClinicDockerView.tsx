@@ -432,13 +432,14 @@ export const ClinicDockerView: React.FC<ClinicDockerViewProps> = ({
 
           <div>
             <label htmlFor="set-doc-cred" className="block text-xs font-bold text-slate-700 mb-1">
-              Credentials (e.g., MD, FPCP)
+              Credentials / Signatory Suffix (Optional)
             </label>
             <input
               id="set-doc-cred"
               type="text"
               value={doctorCredentials}
               onChange={(e) => setDoctorCredentials(e.target.value)}
+              placeholder="Optional title or credentials"
               className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 bg-white"
             />
           </div>
@@ -1008,16 +1009,16 @@ export const ClinicDockerView: React.FC<ClinicDockerViewProps> = ({
           </div>
 
           <div className="space-y-1.5">
-            <p className="font-bold text-xs text-slate-900">Run with Docker Compose</p>
+            <p className="font-bold text-xs text-slate-900">Run on Windows / Linux Server with Docker Compose</p>
             <pre className="bg-slate-900 text-slate-100 p-3.5 text-xs font-mono-num overflow-x-auto">
-{`# 1. Copy environment template & set passwords
-cp .env.example .env
+{`# 1. Copy environment template & set SQL passwords
+copy .env.example .env   # (Windows) or cp .env.example .env (Mac/Linux)
 
-# 2. Build & start App + PostgreSQL + Upload Volume
+# 2. Start Clinic App + PostgreSQL (auto-syncs DB schema)
 docker compose up -d --build
 
-# 3. Push Drizzle schema to PostgreSQL
-docker compose exec app npx drizzle-kit push --config=src/db/drizzle.config.ts`}
+# 3. Optional: Enable Tailscale VPN for outside-clinic access
+docker compose --profile vpn up -d`}
             </pre>
           </div>
         </div>
@@ -1033,7 +1034,8 @@ docker compose exec app npx drizzle-kit push --config=src/db/drizzle.config.ts`}
                 </code>
               </p>
               <p className="text-xs text-slate-600 mt-1">
-                Docker Compose configures container hostname <code className="bg-slate-100 px-1">{networkInfo.hostname}</code> and <code className="bg-slate-100 px-1">APP_URL</code> automatically.
+                Remote Tailscale VPN (when enabled with <code className="bg-slate-100 px-1">--profile vpn</code>):{' '}
+                <code className="bg-slate-100 px-1">http://{networkInfo.hostname}:3000</code> from any iPad or laptop running Tailscale.
               </p>
             </div>
           </div>
@@ -1041,7 +1043,7 @@ docker compose exec app npx drizzle-kit push --config=src/db/drizzle.config.ts`}
           <div className="space-y-1.5">
             <p className="font-bold text-xs text-slate-900">One-Time Host PC Name Setup (mDNS / Bonjour)</p>
             <pre className="bg-slate-900 text-slate-100 p-3 text-xs font-mono-num overflow-x-auto">
-{`# Windows PowerShell Admin:
+{`# Windows PowerShell Admin (Laptop / Desk Server):
 Rename-Computer -NewName "${networkInfo.hostname}" -Restart
 
 # macOS Terminal:

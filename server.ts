@@ -18,12 +18,14 @@ import {
   deleteClinicAccount,
   deleteEmailReminder,
   deleteMedicalCertificate,
+  deleteMedicineRecord,
   deletePatientRecord,
   deletePrescription,
   deleteRxTemplate,
   deleteScannedDocumentRecord,
   dispenseMedicine,
   dispenseMedicineBatch,
+  ensureClinicSchema,
   getAdminClinicSettings,
   getClinicWorklist,
   getEffectiveSmtpOverride,
@@ -40,11 +42,13 @@ import {
   resolveClinicOwnerUid,
   savePrescription,
   saveScannedDocumentRecord,
+  searchPublicPatientsForFollowUp,
   sendEmailReminderById,
   updateAdminClinicSettings,
   updateClinicAccount,
   updateEmailReminder,
   updateMedicalCertificate,
+  updateMedicineDetails,
   updatePatientDetails,
   updatePrescription,
   updateRxTemplate,
@@ -326,14 +330,24 @@ app.get('/api/worklist', requireAuth, async (_req: AuthRequest, res) => {
 app.post('/api/patients/register', requireAuth, async (req: AuthRequest, res) => {
   try {
     const workspaceUid = await resolveClinicOwnerUid();
-    const body = req.body;
-    if (!body.firstName || !body.lastName || !body.gender || !body.birthday || !body.contactNumber || !body.address) {
+    const body = req.body ?? {};
+    const parsedExistingId =
+      body.existingPatientId !== null &&
+      body.existingPatientId !== undefined &&
+      Number.isInteger(Number(body.existingPatientId)) &&
+      Number(body.existingPatientId) > 0
+        ? Number(body.existingPatientId)
+        : null;
+
+    if (!parsedExistingId && (!body.firstName || !body.lastName || !body.gender || !body.birthday || !body.contactNumber || !body.address)) {
       res.status(400).json({ error: 'Please complete all required patient registration fields.' });
       return;
     }
 
     const result = await registerPatientAndVisit(workspaceUid, {
       ...body,
+      existingPatientId: parsedExistingId,
+      preserveExistingProfile: Boolean(parsedExistingId && body.preserveExistingProfile),
       uploadedBy: req.user!.displayName || req.user!.email || 'Clinic Staff',
     });
     res.status(201).json(result);
@@ -344,10 +358,36 @@ app.post('/api/patients/register', requireAuth, async (req: AuthRequest, res) =>
   }
 });
 
+app.get('/api/public/patients/search', async (req, res) => {
+  try {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (q.length < 2) {
+      res.json({ patients: [] });
+      return;
+    }
+
+    const preferredClinicUid = typeof req.query.clinic === 'string' ? req.query.clinic : null;
+    const ownerUid = await resolveClinicOwnerUid(preferredClinicUid);
+    const patientsList = await searchPublicPatientsForFollowUp(ownerUid, q);
+    res.json({ patients: patientsList });
+  } catch (error: unknown) {
+    console.error('Public patient search error:', error);
+    res.status(500).json({ error: 'Unable to search returning patients.' });
+  }
+});
+
 app.post('/api/public/register', async (req, res) => {
   try {
-    const body = req.body;
-    if (!body.firstName || !body.lastName || !body.gender || !body.birthday || !body.contactNumber || !body.address) {
+    const body = req.body ?? {};
+    const parsedExistingId =
+      body.existingPatientId !== null &&
+      body.existingPatientId !== undefined &&
+      Number.isInteger(Number(body.existingPatientId)) &&
+      Number(body.existingPatientId) > 0
+        ? Number(body.existingPatientId)
+        : null;
+
+    if (!parsedExistingId && (!body.firstName || !body.lastName || !body.gender || !body.birthday || !body.contactNumber || !body.address)) {
       res.status(400).json({ error: 'Please complete all required patient registration fields.' });
       return;
     }
@@ -357,7 +397,14 @@ app.post('/api/public/register', async (req, res) => {
 
     const result = await registerPatientAndVisit(ownerUid, {
       ...body,
-      existingPatientId: null,
+      existingPatientId: parsedExistingId,
+      preserveExistingProfile: Boolean(parsedExistingId),
+      firstName: String(body.firstName || ''),
+      lastName: String(body.lastName || ''),
+      gender: String(body.gender || 'Male'),
+      birthday: String(body.birthday || ''),
+      address: String(body.address || ''),
+      contactNumber: String(body.contactNumber || ''),
       uploadedBy: 'Front Desk iPad / QR',
     });
 
@@ -713,9 +760,9 @@ app.get('/api/inventory', requireAuth, async (_req: AuthRequest, res) => {
 app.post('/api/medicines', requireAuth, async (req: AuthRequest, res) => {
   try {
     const workspaceUid = await resolveClinicOwnerUid();
-    const { name, genericName, form, unit, reorderLevel, initialBatch } = req.body;
+    const { name, genericName, form, unit, defaultFrequency, reorderLevel, initialBatch } = req.body;
     if (!name || !form || !unit) {
-      res.status(400).json({ error: 'Medicine name, form, and unit are required.' });
+      res.status(400).json({ error: 'Medicine name, form, and qty type/unit are required.' });
       return;
     }
     const medicine = await createMedicineWithOptionalBatch(workspaceUid, {
@@ -723,6 +770,7 @@ app.post('/api/medicines', requireAuth, async (req: AuthRequest, res) => {
       genericName,
       form,
       unit,
+      defaultFrequency,
       reorderLevel: Number(reorderLevel) || 20,
       initialBatch: initialBatch || null,
       performedBy: req.user!.displayName || req.user!.email || 'Clinic Staff',
@@ -732,6 +780,52 @@ app.post('/api/medicines', requireAuth, async (req: AuthRequest, res) => {
     console.error('Create medicine error:', error);
     const message = error instanceof Error ? error.message : 'Failed to add medicine';
     res.status(500).json({ error: message });
+  }
+});
+
+app.put('/api/medicines/:medicineId', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const workspaceUid = await resolveClinicOwnerUid();
+    const medicineId = Number(req.params.medicineId);
+    if (!Number.isInteger(medicineId) || medicineId <= 0) {
+      res.status(400).json({ error: 'Invalid medicine ID.' });
+      return;
+    }
+    const { name, genericName, form, unit, defaultFrequency, reorderLevel } = req.body ?? {};
+    if (!name || !String(name).trim() || !form || !String(form).trim() || !unit || !String(unit).trim()) {
+      res.status(400).json({ error: 'Medicine name, form, and qty type/unit are required.' });
+      return;
+    }
+    const medicine = await updateMedicineDetails(workspaceUid, medicineId, {
+      name: String(name),
+      genericName: genericName ? String(genericName) : null,
+      form: String(form),
+      unit: String(unit),
+      defaultFrequency: defaultFrequency ? String(defaultFrequency) : null,
+      reorderLevel: Number(reorderLevel) || 20,
+    });
+    res.json({ medicine });
+  } catch (error: unknown) {
+    console.error('Update medicine error:', error);
+    const message = error instanceof Error ? error.message : 'Failed to update medicine';
+    res.status(400).json({ error: message });
+  }
+});
+
+app.delete('/api/medicines/:medicineId', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const workspaceUid = await resolveClinicOwnerUid();
+    const medicineId = Number(req.params.medicineId);
+    if (!Number.isInteger(medicineId) || medicineId <= 0) {
+      res.status(400).json({ error: 'Invalid medicine ID.' });
+      return;
+    }
+    await deleteMedicineRecord(workspaceUid, medicineId);
+    res.json({ deleted: true });
+  } catch (error: unknown) {
+    console.error('Delete medicine error:', error);
+    const message = error instanceof Error ? error.message : 'Failed to delete medicine';
+    res.status(400).json({ error: message });
   }
 });
 
@@ -1008,6 +1102,8 @@ app.delete('/api/email-reminders/:reminderId', requireAuth, async (req: AuthRequ
 });
 
 async function startServer() {
+  await ensureClinicSchema();
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

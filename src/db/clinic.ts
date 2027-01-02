@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { and, asc, desc, eq, isNotNull, lte, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, isNotNull, isNull, lte, sql } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
   clinicSettings,
@@ -23,11 +23,15 @@ import {
 import { DOCTOR_PROFILE } from '../constants/clinic.ts';
 import {
   buildAppointmentReminderEmail,
+  buildVisitBaselineHistory,
+  calculateAgeFromBirthday,
   computeDefaultReminderSendDate,
+  filterExistingPatientsForFollowUp,
   formatClinicCode,
   formatPatientNumber,
   getNextPatientSequence,
   getNextVisitSequence,
+  maskContactNumber,
   planFefoDeduction,
 } from '../utils/clinicLogic.ts';
 import { hashPassword, verifyConstantTimeText, verifyPassword } from '../lib/localAuth.ts';
@@ -193,26 +197,176 @@ const DEFAULT_MEDICINES: Array<{
   genericName: string;
   form: string;
   unit: string;
+  defaultFrequency: string;
   reorderLevel: number;
 }> = [
-  { name: 'Cefixime (Bacticef) 200 mg/tablet', genericName: 'Cefixime', form: 'Tablet', unit: 'tablet', reorderLevel: 20 },
-  { name: 'Acetylcysteine (EXFLEM) 600 mg/sachet', genericName: 'Acetylcysteine', form: 'Sachet', unit: 'sachet', reorderLevel: 20 },
-  { name: 'Co-Amoxiclav (Amoclav) 625 mg/tablet', genericName: 'Amoxicillin + Clavulanic Acid', form: 'Tablet', unit: 'tablet', reorderLevel: 20 },
-  { name: 'Ascorbic Acid + Zinc (ImmunPro)', genericName: 'Ascorbic Acid + Zinc', form: 'Tablet', unit: 'tablet', reorderLevel: 30 },
-  { name: 'Paracetamol + Phenylpropanolamine + Chlorphenamine (SYMDEX)', genericName: 'Paracetamol + Phenylpropanolamine + Chlorphenamine', form: 'Tablet', unit: 'tablet', reorderLevel: 20 },
-  { name: 'Kamillosan Plus Throat Spray', genericName: 'Chamomile + Essential Oils', form: 'Spray', unit: 'bottle', reorderLevel: 5 },
-  { name: 'Pantoprazole + Domperidone 40/30 mg (Panto-Plus)', genericName: 'Pantoprazole + Domperidone', form: 'Tablet', unit: 'tablet', reorderLevel: 20 },
-  { name: 'Gaviscon Oral Suspension', genericName: 'Sodium Alginate + Sodium Bicarbonate', form: 'Suspension', unit: 'sachet', reorderLevel: 20 },
-  { name: 'Azithromycin 500 mg/tablet', genericName: 'Azithromycin', form: 'Tablet', unit: 'tablet', reorderLevel: 15 },
-  { name: 'Benzydamine (Difflam) Lozenges', genericName: 'Benzydamine', form: 'Lozenge', unit: 'lozenge', reorderLevel: 20 },
-  { name: 'Losartan 50 mg/tablet', genericName: 'Losartan Potassium', form: 'Tablet', unit: 'tablet', reorderLevel: 30 },
-  { name: 'Atorvastatin 20 mg/tablet', genericName: 'Atorvastatin Calcium', form: 'Tablet', unit: 'tablet', reorderLevel: 30 },
-  { name: 'Colchicine 500 mcg/tablet', genericName: 'Colchicine', form: 'Tablet', unit: 'tablet', reorderLevel: 20 },
-  { name: 'Etoricoxib 90 mg/tablet', genericName: 'Etoricoxib', form: 'Tablet', unit: 'tablet', reorderLevel: 15 },
-  { name: 'Febuxostat 40 mg/tablet', genericName: 'Febuxostat', form: 'Tablet', unit: 'tablet', reorderLevel: 20 },
-  { name: 'Montelukast + Levocetirizine (Montair-LC)', genericName: 'Montelukast + Levocetirizine', form: 'Tablet', unit: 'tablet', reorderLevel: 20 },
-  { name: 'Butamirate Citrate (Sinecod Forte) 50 mg/tablet', genericName: 'Butamirate Citrate', form: 'Tablet', unit: 'tablet', reorderLevel: 20 },
+  {
+    name: 'Cefixime (Bacticef) 200 mg/tablet',
+    genericName: 'Cefixime',
+    form: 'Tablet',
+    unit: 'tablet',
+    defaultFrequency: '1 tablet every 12 hours for 7 days on full stomach',
+    reorderLevel: 20,
+  },
+  {
+    name: 'Acetylcysteine (EXFLEM) 600 mg/sachet',
+    genericName: 'Acetylcysteine',
+    form: 'Sachet',
+    unit: 'sachet',
+    defaultFrequency: 'Dissolve 1 sachet in a glass of water and drink once daily for 7 days',
+    reorderLevel: 20,
+  },
+  {
+    name: 'Co-Amoxiclav (Amoclav) 625 mg/tablet',
+    genericName: 'Amoxicillin + Clavulanic Acid',
+    form: 'Tablet',
+    unit: 'tablet',
+    defaultFrequency: '1 tablet every 12 hours for 7 days with full stomach',
+    reorderLevel: 20,
+  },
+  {
+    name: 'Ascorbic Acid + Zinc (ImmunPro)',
+    genericName: 'Ascorbic Acid + Zinc',
+    form: 'Tablet',
+    unit: 'tablet',
+    defaultFrequency: '1 tablet once a day',
+    reorderLevel: 30,
+  },
+  {
+    name: 'Paracetamol + Phenylpropanolamine + Chlorphenamine (SYMDEX)',
+    genericName: 'Paracetamol + Phenylpropanolamine + Chlorphenamine',
+    form: 'Tablet',
+    unit: 'tablet',
+    defaultFrequency: '1 tablet every 6 hours as needed for fever/colds (3 days)',
+    reorderLevel: 20,
+  },
+  {
+    name: 'Kamillosan Plus Throat Spray',
+    genericName: 'Chamomile + Essential Oils',
+    form: 'Spray',
+    unit: 'bottle',
+    defaultFrequency: '2 puffs 3-4x/day as needed for throat discomfort',
+    reorderLevel: 5,
+  },
+  {
+    name: 'Pantoprazole + Domperidone 40/30 mg (Panto-Plus)',
+    genericName: 'Pantoprazole + Domperidone',
+    form: 'Tablet',
+    unit: 'tablet',
+    defaultFrequency: '1 tablet 2x a day before meals for 1 week',
+    reorderLevel: 20,
+  },
+  {
+    name: 'Gaviscon Oral Suspension',
+    genericName: 'Sodium Alginate + Sodium Bicarbonate',
+    form: 'Suspension',
+    unit: 'sachet',
+    defaultFrequency: '1 sachet 2x/day (after meal and at bedtime) for 1 week',
+    reorderLevel: 20,
+  },
+  {
+    name: 'Azithromycin 500 mg/tablet',
+    genericName: 'Azithromycin',
+    form: 'Tablet',
+    unit: 'tablet',
+    defaultFrequency: '1 tablet once daily for 3 days',
+    reorderLevel: 15,
+  },
+  {
+    name: 'Benzydamine (Difflam) Lozenges',
+    genericName: 'Benzydamine',
+    form: 'Lozenge',
+    unit: 'lozenge',
+    defaultFrequency: 'Dissolve 1 lozenge every 4 hours as needed for sore throat',
+    reorderLevel: 20,
+  },
+  {
+    name: 'Losartan 50 mg/tablet',
+    genericName: 'Losartan Potassium',
+    form: 'Tablet',
+    unit: 'tablet',
+    defaultFrequency: '1 tablet once daily in the morning',
+    reorderLevel: 30,
+  },
+  {
+    name: 'Atorvastatin 20 mg/tablet',
+    genericName: 'Atorvastatin Calcium',
+    form: 'Tablet',
+    unit: 'tablet',
+    defaultFrequency: '1 tablet once daily at bedtime',
+    reorderLevel: 30,
+  },
+  {
+    name: 'Colchicine 500 mcg/tablet',
+    genericName: 'Colchicine',
+    form: 'Tablet',
+    unit: 'tablet',
+    defaultFrequency: '1 tablet 2x a day for 5 days',
+    reorderLevel: 20,
+  },
+  {
+    name: 'Etoricoxib 90 mg/tablet',
+    genericName: 'Etoricoxib',
+    form: 'Tablet',
+    unit: 'tablet',
+    defaultFrequency: '1 tablet once daily after meal for 5 days',
+    reorderLevel: 15,
+  },
+  {
+    name: 'Febuxostat 40 mg/tablet',
+    genericName: 'Febuxostat',
+    form: 'Tablet',
+    unit: 'tablet',
+    defaultFrequency: '1 tablet once daily maintenance',
+    reorderLevel: 20,
+  },
+  {
+    name: 'Montelukast + Levocetirizine (Montair-LC)',
+    genericName: 'Montelukast + Levocetirizine',
+    form: 'Tablet',
+    unit: 'tablet',
+    defaultFrequency: '1 tablet once daily at bedtime for 10 days',
+    reorderLevel: 20,
+  },
+  {
+    name: 'Butamirate Citrate (Sinecod Forte) 50 mg/tablet',
+    genericName: 'Butamirate Citrate',
+    form: 'Tablet',
+    unit: 'tablet',
+    defaultFrequency: '1 tablet every 8 hours as needed for dry cough',
+    reorderLevel: 20,
+  },
 ];
+
+let schemaReadyPromise: Promise<void> | null = null;
+
+export async function ensureClinicSchema(): Promise<void> {
+  if (!schemaReadyPromise) {
+    schemaReadyPromise = (async () => {
+      const colCheck = await db.execute(sql`
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_name = 'medicines' AND column_name = 'default_frequency'
+      `);
+      const hasCol = Array.isArray(colCheck.rows) && colCheck.rows.length > 0;
+      if (!hasCol) {
+        await db.execute(sql`ALTER TABLE medicines ADD COLUMN IF NOT EXISTS default_frequency text`);
+        for (const med of DEFAULT_MEDICINES) {
+          if (med.defaultFrequency) {
+            await db
+              .update(medicines)
+              .set({ defaultFrequency: med.defaultFrequency })
+              .where(and(eq(medicines.name, med.name), isNull(medicines.defaultFrequency)));
+          }
+        }
+      }
+    })().catch((err) => {
+      schemaReadyPromise = null;
+      throw err;
+    });
+  }
+  return schemaReadyPromise;
+}
 
 const PENDING_KIOSK_OWNER_UID = 'doc-al-pending';
 
@@ -281,6 +435,7 @@ async function ensureWorkspaceSeeded(ownerUid: string): Promise<void> {
     .limit(1);
 
   if (existingMedicines.length === 0) {
+    await ensureClinicSchema();
     await db.insert(medicines).values(
       DEFAULT_MEDICINES.map((med) => ({
         ownerUid,
@@ -288,6 +443,7 @@ async function ensureWorkspaceSeeded(ownerUid: string): Promise<void> {
         genericName: med.genericName,
         form: med.form,
         unit: med.unit,
+        defaultFrequency: med.defaultFrequency,
         reorderLevel: med.reorderLevel,
       })),
     );
@@ -599,7 +755,7 @@ export async function getPublicClinicProfile(ownerUid: string) {
   return {
     clinicName: row.clinicName || DOCTOR_PROFILE.clinicName,
     doctorName: row.doctorName || DOCTOR_PROFILE.name,
-    doctorCredentials: row.doctorCredentials || DOCTOR_PROFILE.credentials,
+    doctorCredentials: row.doctorCredentials ?? DOCTOR_PROFILE.credentials,
     doctorSpecialty: row.doctorSpecialty || DOCTOR_PROFILE.specialty,
     doctorLicenseNumber: row.doctorLicenseNumber || '',
     clinicCity: row.clinicCity || DOCTOR_PROFILE.city,
@@ -675,7 +831,7 @@ export async function updateAdminClinicSettings(
     ownerUid,
     clinicName: payload.clinicName.trim() || DOCTOR_PROFILE.clinicName,
     doctorName: payload.doctorName.trim() || DOCTOR_PROFILE.name,
-    doctorCredentials: payload.doctorCredentials.trim() || DOCTOR_PROFILE.credentials,
+    doctorCredentials: payload.doctorCredentials.trim(),
     doctorSpecialty: payload.doctorSpecialty.trim() || DOCTOR_PROFILE.specialty,
     doctorLicenseNumber: payload.doctorLicenseNumber.trim(),
     clinicCity: payload.clinicCity.trim() || DOCTOR_PROFILE.city,
@@ -738,8 +894,58 @@ export async function getClinicWorklist(ownerUid: string) {
   }
 }
 
+export interface PublicFollowUpSearchMatch {
+  id: number;
+  mrn: string;
+  firstName: string;
+  lastName: string;
+  gender: string;
+  ageLabel: string;
+  maskedContact: string;
+}
+
+export async function searchPublicPatientsForFollowUp(
+  ownerUid: string,
+  rawQuery: string,
+): Promise<PublicFollowUpSearchMatch[]> {
+  const cleanQuery = rawQuery.trim();
+  if (cleanQuery.length < 2) {
+    return [];
+  }
+
+  const rows = await db
+    .select({
+      id: patients.id,
+      mrn: patients.mrn,
+      firstName: patients.firstName,
+      lastName: patients.lastName,
+      gender: patients.gender,
+      birthday: patients.birthday,
+      contactNumber: patients.contactNumber,
+    })
+    .from(patients)
+    .where(eq(patients.ownerUid, ownerUid));
+
+  const matched = filterExistingPatientsForFollowUp(
+    rows.map((r) => ({ ...r, address: null })),
+    cleanQuery,
+    10,
+  );
+
+  return matched.map((p) => ({
+    id: p.id,
+    mrn: p.mrn,
+    firstName: p.firstName,
+    lastName: p.lastName,
+    gender: p.gender,
+    ageLabel: calculateAgeFromBirthday(p.birthday).label,
+    maskedContact: maskContactNumber(p.contactNumber),
+  }));
+}
+
 export interface RegisterPatientPayload {
   existingPatientId?: number | null;
+  preserveExistingProfile?: boolean;
   firstName: string;
   lastName: string;
   gender: string;
@@ -794,30 +1000,36 @@ export async function registerPatientAndVisit(ownerUid: string, payload: Registe
           .from(patients)
           .where(and(eq(patients.id, payload.existingPatientId), eq(patients.ownerUid, ownerUid)));
         if (found.length > 0) {
-          const updated = await tx
-            .update(patients)
-            .set({
-              address: payload.address,
-              contactNumber: payload.contactNumber,
-              email: payload.email || null,
-              guardianName: payload.guardianName || null,
-              guardianContact: payload.guardianContact || null,
-              bloodType: payload.bloodType || null,
-              isSmoker: payload.isSmoker,
-              isDrinker: payload.isDrinker,
-              hasSurgicalHistory: payload.hasSurgicalHistory,
-              surgicalHistoryNotes: payload.surgicalHistoryNotes || null,
-              hasObHistory: payload.hasObHistory,
-              obHistoryNotes: payload.obHistoryNotes || null,
-              hasSexualHistory: payload.hasSexualHistory,
-              sexualHistoryNotes: payload.sexualHistoryNotes || null,
-              isHmoRegistered: payload.isHmoRegistered,
-              hmoProvider: payload.hmoProvider || null,
-              hmoIdNumber: payload.hmoIdNumber?.trim() || null,
-            })
-            .where(and(eq(patients.id, payload.existingPatientId), eq(patients.ownerUid, ownerUid)))
-            .returning();
-          patientRecord = updated[0];
+          if (payload.preserveExistingProfile) {
+            patientRecord = found[0];
+          } else {
+            const updated = await tx
+              .update(patients)
+              .set({
+                address: payload.address,
+                contactNumber: payload.contactNumber,
+                email: payload.email || null,
+                guardianName: payload.guardianName || null,
+                guardianContact: payload.guardianContact || null,
+                bloodType: payload.bloodType || null,
+                isSmoker: payload.isSmoker,
+                isDrinker: payload.isDrinker,
+                hasSurgicalHistory: payload.hasSurgicalHistory,
+                surgicalHistoryNotes: payload.surgicalHistoryNotes || null,
+                hasObHistory: payload.hasObHistory,
+                obHistoryNotes: payload.obHistoryNotes || null,
+                hasSexualHistory: payload.hasSexualHistory,
+                sexualHistoryNotes: payload.sexualHistoryNotes || null,
+                isHmoRegistered: payload.isHmoRegistered,
+                hmoProvider: payload.hmoProvider || null,
+                hmoIdNumber: payload.hmoIdNumber?.trim() || null,
+              })
+              .where(and(eq(patients.id, payload.existingPatientId), eq(patients.ownerUid, ownerUid)))
+              .returning();
+            patientRecord = updated[0];
+          }
+        } else if (payload.preserveExistingProfile) {
+          throw new Error('Selected returning patient record was not found.');
         }
       }
 
@@ -867,18 +1079,26 @@ export async function registerPatientAndVisit(ownerUid: string, payload: Registe
       const nextVisitSeq = getNextVisitSequence(existingVisits.map((v) => v.visitCode));
       const visitCode = formatClinicCode('OPD', nextVisitSeq);
 
-      const historyParts: string[] = [];
-      if (payload.isSmoker) historyParts.push('Smoker');
-      if (payload.isDrinker) historyParts.push('Alcohol drinker');
-      if (payload.hasSurgicalHistory) {
-        historyParts.push(`Surgical: ${payload.surgicalHistoryNotes || 'Yes'}`);
-      }
-      if (payload.hasObHistory) {
-        historyParts.push(`OB: ${payload.obHistoryNotes || 'Yes'}`);
-      }
-      if (payload.hasSexualHistory) {
-        historyParts.push(`Sexual: ${payload.sexualHistoryNotes || 'Yes'}`);
-      }
+      const historySource = payload.preserveExistingProfile ? patientRecord : payload;
+      const { pastMedicalHistory, personalSocialHistory } = buildVisitBaselineHistory(historySource);
+
+      const effectiveVisitMode = payload.preserveExistingProfile
+        ? patientRecord.isHmoRegistered
+          ? 'HMO'
+          : 'WALK_IN'
+        : payload.visitMode;
+      const effectiveHmoProvider =
+        effectiveVisitMode === 'HMO'
+          ? payload.preserveExistingProfile
+            ? patientRecord.hmoProvider || 'HMO Registered'
+            : payload.hmoProvider?.trim() || 'HMO Registered'
+          : null;
+      const effectiveHmoIdNumber =
+        effectiveVisitMode === 'HMO'
+          ? payload.preserveExistingProfile
+            ? patientRecord.hmoIdNumber || null
+            : payload.hmoIdNumber?.trim() || null
+          : null;
 
       const insertedVisit = await tx
         .insert(visits)
@@ -888,9 +1108,9 @@ export async function registerPatientAndVisit(ownerUid: string, payload: Registe
           visitCode,
           clinicLocation: payload.clinicLocation,
           purpose: payload.purpose,
-          visitMode: payload.visitMode,
-          hmoProvider: payload.visitMode === 'HMO' ? payload.hmoProvider?.trim() || 'HMO Registered' : null,
-          hmoIdNumber: payload.visitMode === 'HMO' ? payload.hmoIdNumber?.trim() || null : null,
+          visitMode: effectiveVisitMode,
+          hmoProvider: effectiveHmoProvider,
+          hmoIdNumber: effectiveHmoIdNumber,
           status: 'Arrived',
           temperature: payload.temperature || null,
           respiratoryRate: payload.respiratoryRate || null,
@@ -901,17 +1121,17 @@ export async function registerPatientAndVisit(ownerUid: string, payload: Registe
           weightKg: payload.weightKg || null,
           chiefComplaints:
             payload.chiefComplaints?.trim() ||
-            (payload.purpose === 'APE'
-              ? 'For Annual Physical Examination'
-              : payload.purpose === 'PEME'
-                ? 'For Pre-Employment Medical Examination'
-                : payload.purpose === 'MED_CERT'
-                  ? 'For Medical Certificate Request'
-                  : 'For Internal Medicine Consultation'),
-          pastMedicalHistory: payload.hasSurgicalHistory
-            ? `Surgical history: ${payload.surgicalHistoryNotes || 'Yes'}`
-            : 'None reported',
-          personalSocialHistory: historyParts.length > 0 ? historyParts.join(' · ') : 'Non-smoker, non-drinker',
+            (payload.preserveExistingProfile
+              ? 'Follow-up Check-up'
+              : payload.purpose === 'APE'
+                ? 'For Annual Physical Examination'
+                : payload.purpose === 'PEME'
+                  ? 'For Pre-Employment Medical Examination'
+                  : payload.purpose === 'MED_CERT'
+                    ? 'For Medical Certificate Request'
+                    : 'For Internal Medicine Consultation'),
+          pastMedicalHistory,
+          personalSocialHistory,
         })
         .returning();
 
@@ -1431,6 +1651,7 @@ export async function deleteScannedDocumentRecord(ownerUid: string, documentId: 
 
 export async function getInventoryData(ownerUid: string) {
   try {
+    await ensureClinicSchema();
     let medRows = await db
       .select()
       .from(medicines)
@@ -1475,6 +1696,7 @@ export async function getInventoryData(ownerUid: string) {
             genericName: med.genericName,
             form: med.form,
             unit: med.unit,
+            defaultFrequency: med.defaultFrequency,
             reorderLevel: med.reorderLevel,
           })),
         )
@@ -1622,6 +1844,7 @@ export async function createMedicineWithOptionalBatch(
     genericName?: string;
     form: string;
     unit: string;
+    defaultFrequency?: string | null;
     reorderLevel: number;
     initialBatch?: {
       batchNumber: string;
@@ -1633,6 +1856,7 @@ export async function createMedicineWithOptionalBatch(
   },
 ) {
   try {
+    await ensureClinicSchema();
     return await db.transaction(async (tx) => {
       const insertedMed = await tx
         .insert(medicines)
@@ -1640,8 +1864,9 @@ export async function createMedicineWithOptionalBatch(
           ownerUid,
           name: payload.name.trim(),
           genericName: payload.genericName?.trim() || null,
-          form: payload.form,
-          unit: payload.unit,
+          form: payload.form.trim(),
+          unit: payload.unit.trim(),
+          defaultFrequency: payload.defaultFrequency?.trim() || null,
           reorderLevel: payload.reorderLevel,
         })
         .returning();
@@ -1680,6 +1905,63 @@ export async function createMedicineWithOptionalBatch(
   } catch (error) {
     console.error('Failed to create medicine:', error);
     throw new Error('Failed to add medicine to inventory.', { cause: error });
+  }
+}
+
+export async function updateMedicineDetails(
+  ownerUid: string,
+  medicineId: number,
+  payload: {
+    name: string;
+    genericName?: string | null;
+    form: string;
+    unit: string;
+    defaultFrequency?: string | null;
+    reorderLevel: number;
+  },
+) {
+  try {
+    await ensureClinicSchema();
+    const updated = await db
+      .update(medicines)
+      .set({
+        name: payload.name.trim(),
+        genericName: payload.genericName?.trim() || null,
+        form: payload.form.trim(),
+        unit: payload.unit.trim(),
+        defaultFrequency: payload.defaultFrequency?.trim() || null,
+        reorderLevel: Math.max(1, Number(payload.reorderLevel) || 20),
+      })
+      .where(and(eq(medicines.id, medicineId), eq(medicines.ownerUid, ownerUid)))
+      .returning();
+
+    if (updated.length === 0) {
+      throw new Error('Medicine not found.');
+    }
+    return updated[0];
+  } catch (error) {
+    console.error('Failed to update medicine:', error);
+    const msg = error instanceof Error ? error.message : 'Failed to update medicine.';
+    throw new Error(msg, { cause: error });
+  }
+}
+
+export async function deleteMedicineRecord(ownerUid: string, medicineId: number) {
+  try {
+    await ensureClinicSchema();
+    const deleted = await db
+      .delete(medicines)
+      .where(and(eq(medicines.id, medicineId), eq(medicines.ownerUid, ownerUid)))
+      .returning({ id: medicines.id });
+
+    if (deleted.length === 0) {
+      throw new Error('Medicine not found.');
+    }
+    return deleted[0];
+  } catch (error) {
+    console.error('Failed to delete medicine:', error);
+    const msg = error instanceof Error ? error.message : 'Failed to delete medicine.';
+    throw new Error(msg, { cause: error });
   }
 }
 

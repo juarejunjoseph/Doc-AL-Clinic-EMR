@@ -1,12 +1,15 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
   ClipboardCheck,
-  Eye,
   FileSpreadsheet,
+  FileText,
   PackagePlus,
+  Pencil,
   Plus,
   RefreshCw,
+  Save,
   Trash2,
   X,
 } from 'lucide-react';
@@ -23,6 +26,41 @@ import {
   getStockStatus,
 } from '../utils/clinicLogic.ts';
 import { authFetch } from '../lib/authClient.ts';
+
+export const MEDICINE_FORM_OPTIONS = [
+  'Tablet',
+  'Capsule',
+  'Sachet',
+  'Syrup',
+  'Suspension',
+  'Spray',
+  'Patch / Pad',
+  'Vial',
+  'Ampule',
+  'Drops',
+  'Cream / Ointment',
+  'Inhaler',
+  'Lozenge',
+  'Suppository',
+];
+
+export const QTY_TYPE_OPTIONS = [
+  'tablet',
+  'capsule',
+  'bottle',
+  'pad',
+  'sachet',
+  'vial',
+  'ampule',
+  'tube',
+  'box',
+  'strip',
+  'lozenge',
+  'inhaler',
+  'dropper',
+  'piece',
+  'pack',
+];
 
 interface InventoryViewProps {
   medicines: MedicineRecord[];
@@ -58,11 +96,23 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [genericName, setGenericName] = useState('');
   const [medForm, setMedForm] = useState('Tablet');
   const [medUnit, setMedUnit] = useState('tablet');
+  const [medDefaultFreq, setMedDefaultFreq] = useState('');
   const [reorderLevel, setReorderLevel] = useState('20');
   const [initBatchNum, setInitBatchNum] = useState('');
   const [initQty, setInitQty] = useState('');
   const [initExpiry, setInitExpiry] = useState('');
   const [initSupplier, setInitSupplier] = useState('');
+
+  // Edit Medicine form
+  const [editingMed, setEditingMed] = useState<MedicineRecord | null>(null);
+  const [editMedName, setEditMedName] = useState('');
+  const [editGenericName, setEditGenericName] = useState('');
+  const [editMedForm, setEditMedForm] = useState('Tablet');
+  const [editMedUnit, setEditMedUnit] = useState('tablet');
+  const [editMedDefaultFreq, setEditMedDefaultFreq] = useState('');
+  const [editReorderLevel, setEditReorderLevel] = useState('20');
+  const [confirmDeleteMed, setConfirmDeleteMed] = useState(false);
+  const [showDeleteMedModal, setShowDeleteMedModal] = useState(false);
 
   // SAP B1-Inspired Batch Stock-In Form & Preview
   const [showBatchStockIn, setShowBatchStockIn] = useState(false);
@@ -163,7 +213,9 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   );
 
   const openBatchStockInWithMedicine = (medicineId?: number) => {
-    setActiveTab('receipts');
+    if (detailMedicineId === null) {
+      setActiveTab('receipts');
+    }
     setShowBatchStockIn(true);
     setSelectedReceiptId(null);
     setShowAddMed(false);
@@ -184,6 +236,21 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     setNotice(null);
   };
 
+  const openEditMedicineModal = (med: MedicineRecord) => {
+    setErrorMsg(null);
+    setNotice(null);
+    setShowAddMed(false);
+    setShowBatchStockIn(false);
+    setEditingMed(med);
+    setEditMedName(med.name);
+    setEditGenericName(med.genericName ?? '');
+    setEditMedForm(med.form || 'Tablet');
+    setEditMedUnit(med.unit || 'tablet');
+    setEditMedDefaultFreq(med.defaultFrequency ?? '');
+    setEditReorderLevel(String(med.reorderLevel || 20));
+    setConfirmDeleteMed(false);
+  };
+
   const handleAddMedicine = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsSaving(true);
@@ -197,6 +264,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           genericName,
           form: medForm,
           unit: medUnit,
+          defaultFrequency: medDefaultFreq,
           reorderLevel: Number(reorderLevel) || 20,
           initialBatch:
             initBatchNum && initQty && initExpiry
@@ -215,6 +283,10 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       setShowAddMed(false);
       setMedName('');
       setGenericName('');
+      setMedForm('Tablet');
+      setMedUnit('tablet');
+      setMedDefaultFreq('');
+      setReorderLevel('20');
       setInitBatchNum('');
       setInitQty('');
       setInitExpiry('');
@@ -222,6 +294,62 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       setNotice('Medicine added to catalog.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to add medicine.');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleUpdateMedicine = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingMed) return;
+    setIsSaving(true);
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      const res = await authFetch(`/api/medicines/${editingMed.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: editMedName,
+          genericName: editGenericName,
+          form: editMedForm,
+          unit: editMedUnit,
+          defaultFrequency: editMedDefaultFreq,
+          reorderLevel: Number(editReorderLevel) || 20,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to update medicine.');
+      await onRefresh();
+      setEditingMed(null);
+      setNotice(`Updated "${editMedName.trim()}" setup.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to update medicine.');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleDeleteMedicine = async (targetMed?: MedicineRecord) => {
+    const medToDelete = targetMed ?? editingMed;
+    if (!medToDelete) return;
+    setIsSaving(true);
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      const res = await authFetch(`/api/medicines/${medToDelete.id}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to delete medicine.');
+      const deletedId = medToDelete.id;
+      const deletedName = medToDelete.name;
+      setEditingMed(null);
+      setShowDeleteMedModal(false);
+      if (detailMedicineId === deletedId) setDetailMedicineId(null);
+      await onRefresh();
+      setNotice(`Removed "${deletedName}" from medicine catalog.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to delete medicine.');
     } finally {
       setIsSaving(false);
     }
@@ -307,50 +435,63 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
   return (
     <div className="max-w-5xl mx-auto space-y-4">
-      {/* Compact Header */}
-      <div className="bg-white border border-slate-200 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold text-[#0B3B8C]">Medicine Stock & Batch Stock-In</h1>
-          <p className="text-xs text-slate-600">
-            {medicines.length} Medicines · {stockReceipts.length} Stock-In Docs · {lowOrOutCount} Low/Out ·{' '}
-            {expiryAlertBatches.length} Expiry Alerts
-          </p>
-        </div>
+      {/* Compact Header (hidden when inside Patient-style Medicine Details view) */}
+      {!detailMedicineSummary && (
+        <div className="bg-white border border-slate-200 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="text-xl font-bold text-[#0B3B8C]">Medicine Stock & Batch Stock-In</h1>
+            <p className="text-xs text-slate-600">
+              {medicines.length} Medicines · {stockReceipts.length} Stock-In Docs · {lowOrOutCount} Low/Out ·{' '}
+              {expiryAlertBatches.length} Expiry Alerts
+            </p>
+          </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => openBatchStockInWithMedicine()}
-            className="inline-flex items-center gap-1.5 px-4 py-1.5 text-sm font-bold bg-[#0077C8] text-white hover:bg-[#0B3B8C] cursor-pointer"
-          >
-            <PackagePlus className="w-4 h-4" />
-            <span>Batch Stock-In</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setErrorMsg(null);
-              setShowAddMed(true);
-              setShowBatchStockIn(false);
-            }}
-            className="inline-flex items-center gap-1.5 px-4 py-1.5 text-sm font-bold bg-[#0B3B8C] text-white hover:bg-[#082d6b] cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Add Medicine</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => openBatchStockInWithMedicine()}
+              className="inline-flex items-center gap-1.5 px-4 py-1.5 text-sm font-bold bg-[#0077C8] text-white hover:bg-[#0B3B8C] cursor-pointer"
+            >
+              <PackagePlus className="w-4 h-4" />
+              <span>Batch Stock-In</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setErrorMsg(null);
+                setShowAddMed(true);
+                setShowBatchStockIn(false);
+              }}
+              className="inline-flex items-center gap-1.5 px-4 py-1.5 text-sm font-bold bg-[#0B3B8C] text-white hover:bg-[#082d6b] cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Add Medicine</span>
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
       {notice && (
         <div className="border border-blue-200 bg-blue-50 text-[#0B3B8C] px-4 py-2 text-sm font-medium">
           {notice}
         </div>
       )}
-      {errorMsg && !showAddMed && !showBatchStockIn && !recountBatch && (
+      {errorMsg && !showAddMed && !editingMed && !showDeleteMedModal && !showBatchStockIn && !recountBatch && (
         <div role="alert" className="border border-red-300 bg-red-50 text-red-800 px-4 py-2 text-sm font-medium">
           {errorMsg}
         </div>
       )}
+
+      <datalist id="med-form-options">
+        {MEDICINE_FORM_OPTIONS.map((opt) => (
+          <option key={opt} value={opt} />
+        ))}
+      </datalist>
+      <datalist id="med-unit-options">
+        {QTY_TYPE_OPTIONS.map((opt) => (
+          <option key={opt} value={opt} />
+        ))}
+      </datalist>
 
       {/* Add Medicine Pop-up Modal */}
       {showAddMed && (
@@ -377,7 +518,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   {errorMsg}
                 </div>
               )}
-              <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
+              <div className="grid grid-cols-1 md:grid-cols-6 gap-3">
                 <div className="md:col-span-2">
                   <label htmlFor="med-name" className="block text-xs font-bold text-slate-700 mb-1">
                     Brand / Display Name *
@@ -392,7 +533,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                     className="w-full px-2.5 py-1.5 text-sm border border-slate-300"
                   />
                 </div>
-                <div>
+                <div className="md:col-span-2">
                   <label htmlFor="med-generic" className="block text-xs font-bold text-slate-700 mb-1">
                     Generic Name
                   </label>
@@ -406,22 +547,49 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 </div>
                 <div>
                   <label htmlFor="med-form" className="block text-xs font-bold text-slate-700 mb-1">
-                    Form
+                    Form *
                   </label>
-                  <select
+                  <input
                     id="med-form"
+                    type="text"
+                    list="med-form-options"
+                    required
                     value={medForm}
                     onChange={(e) => setMedForm(e.target.value)}
+                    placeholder="Tablet / Spray / Pad"
                     className="w-full px-2.5 py-1.5 text-sm border border-slate-300 bg-white"
-                  >
-                    <option value="Tablet">Tablet</option>
-                    <option value="Capsule">Capsule</option>
-                    <option value="Sachet">Sachet</option>
-                    <option value="Syrup">Syrup</option>
-                    <option value="Spray">Spray</option>
-                    <option value="Vial">Vial</option>
-                    <option value="Drops">Drops</option>
-                  </select>
+                  />
+                </div>
+                <div>
+                  <label htmlFor="med-unit" className="block text-xs font-bold text-slate-700 mb-1">
+                    Qty Type (Unit) *
+                  </label>
+                  <input
+                    id="med-unit"
+                    type="text"
+                    list="med-unit-options"
+                    required
+                    value={medUnit}
+                    onChange={(e) => setMedUnit(e.target.value)}
+                    placeholder="tablet / bottle / pad"
+                    className="w-full px-2.5 py-1.5 text-sm border border-slate-300 bg-white"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-6 gap-3">
+                <div className="md:col-span-5">
+                  <label htmlFor="med-default-freq" className="block text-xs font-bold text-slate-700 mb-1">
+                    Default Frequency / Sig
+                  </label>
+                  <input
+                    id="med-default-freq"
+                    type="text"
+                    value={medDefaultFreq}
+                    onChange={(e) => setMedDefaultFreq(e.target.value)}
+                    placeholder="e.g., 1 tablet every 12 hours for 7 days"
+                    className="w-full px-2.5 py-1.5 text-sm border border-slate-300"
+                  />
                 </div>
                 <div>
                   <label htmlFor="med-reorder" className="block text-xs font-bold text-slate-700 mb-1">
@@ -438,21 +606,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 </div>
               </div>
 
-              <div className="pt-3 border-t border-slate-200 grid grid-cols-1 md:grid-cols-5 gap-3">
-                <div>
-                  <label htmlFor="med-unit" className="block text-xs font-bold text-slate-700 mb-1">
-                    Unit
-                  </label>
-                  <input
-                    id="med-unit"
-                    type="text"
-                    required
-                    value={medUnit}
-                    onChange={(e) => setMedUnit(e.target.value)}
-                    placeholder="tablet / bottle"
-                    className="w-full px-2.5 py-1.5 text-sm border border-slate-300"
-                  />
-                </div>
+              <div className="pt-3 border-t border-slate-200 grid grid-cols-1 md:grid-cols-4 gap-3">
                 <div>
                   <label htmlFor="init-batch" className="block text-xs font-bold text-slate-700 mb-1">
                     Initial Batch # (Opt.)
@@ -526,28 +680,19 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         </div>
       )}
 
-      {/* Medicine Batch Details Pop-up Modal */}
-      {detailMedicineSummary && (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white border border-slate-300 w-full max-w-4xl max-h-[90vh] flex flex-col">
+      {/* Edit Medicine Pop-up Modal */}
+      {editingMed && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-[60] bg-slate-900/65 flex items-center justify-center p-4 overflow-y-auto">
+          <form
+            onSubmit={handleUpdateMedicine}
+            className="bg-white border border-slate-300 w-full max-w-3xl max-h-[90vh] flex flex-col"
+          >
             <div className="flex items-center justify-between px-5 py-3.5 bg-[#0B3B8C] text-white">
-              <div>
-                <h2 className="text-base font-bold">
-                  {detailMedicineSummary.medicine.name}
-                  {detailMedicineSummary.medicine.genericName
-                    ? ` (${detailMedicineSummary.medicine.genericName})`
-                    : ''}
-                </h2>
-                <p className="text-xs text-blue-100">
-                  {detailMedicineSummary.medicine.form} · Available:{' '}
-                  {detailMedicineSummary.nonExpiredRemaining} {detailMedicineSummary.medicine.unit} ·
-                  Reorder Level: {detailMedicineSummary.medicine.reorderLevel}
-                </p>
-              </div>
+              <h2 className="text-base font-bold">Edit Medicine Setup</h2>
               <button
                 type="button"
-                aria-label="Close medicine batches modal"
-                onClick={() => setDetailMedicineId(null)}
+                aria-label="Close edit medicine modal"
+                onClick={() => setEditingMed(null)}
                 className="p-1 hover:bg-white/15 cursor-pointer"
               >
                 <X className="w-5 h-5" />
@@ -555,95 +700,422 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             </div>
 
             <div className="flex-1 overflow-y-auto p-5 space-y-4">
-              {detailMedicineSummary.batches.length === 0 ? (
-                <p className="text-sm text-slate-600">No stock batches received for this medicine yet.</p>
-              ) : (
-                <div className="border border-slate-200 overflow-x-auto">
-                  <table className="w-full text-left border-collapse text-sm">
-                    <thead>
-                      <tr className="bg-slate-100 border-b border-slate-200 text-xs font-bold text-slate-700">
-                        <th className="py-2 px-3">Batch #</th>
-                        <th className="py-2 px-3">Remaining / Initial</th>
-                        <th className="py-2 px-3">Expiry Date</th>
-                        <th className="py-2 px-3">Status</th>
-                        <th className="py-2 px-3">Supplier</th>
-                        <th className="py-2 px-3 text-right">Recount</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-200">
-                      {detailMedicineSummary.batches.map((b) => {
-                        const expStatus = getExpiryStatus(b.expiryDate);
-                        return (
-                          <tr key={b.id}>
-                            <td className="py-2 px-3 font-mono-num font-bold text-slate-900">
-                              {b.batchNumber}
-                            </td>
-                            <td className="py-2 px-3 font-mono-num">
-                              <span className="font-bold">{b.quantityRemaining}</span> /{' '}
-                              {b.quantityInitial}
-                            </td>
-                            <td className="py-2 px-3 font-mono-num">{b.expiryDate}</td>
-                            <td className="py-2 px-3">
-                              <span
-                                className={`text-xs font-semibold ${
-                                  expStatus === 'EXPIRED'
-                                    ? 'text-red-700'
-                                    : expStatus === 'NEAR_EXPIRY'
-                                      ? 'text-amber-700'
-                                      : 'text-emerald-700'
-                                }`}
-                              >
-                                {expStatus === 'EXPIRED'
-                                  ? 'Expired'
-                                  : expStatus === 'NEAR_EXPIRY'
-                                    ? 'Near Expiry (≤90d)'
-                                    : 'Valid'}
-                              </span>
-                            </td>
-                            <td className="py-2 px-3 text-slate-600">{b.supplier || '—'}</td>
-                            <td className="py-2 px-3 text-right">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setErrorMsg(null);
-                                  setRecountBatch(b);
-                                  setCountedQty(String(b.quantityRemaining));
-                                  setRecountNotes('');
-                                }}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-bold border border-slate-300 bg-white hover:bg-slate-100 cursor-pointer"
-                              >
-                                <RefreshCw className="w-3 h-3" />
-                                <span>Recount</span>
-                              </button>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
+              {errorMsg && (
+                <div role="alert" className="border border-red-300 bg-red-50 text-red-800 px-3 py-2 text-sm">
+                  {errorMsg}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="edit-med-name" className="block text-xs font-bold text-slate-700 mb-1">
+                    Brand / Display Name *
+                  </label>
+                  <input
+                    id="edit-med-name"
+                    type="text"
+                    required
+                    value={editMedName}
+                    onChange={(e) => setEditMedName(e.target.value)}
+                    className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 bg-white"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-med-generic" className="block text-xs font-bold text-slate-700 mb-1">
+                    Generic Name
+                  </label>
+                  <input
+                    id="edit-med-generic"
+                    type="text"
+                    value={editGenericName}
+                    onChange={(e) => setEditGenericName(e.target.value)}
+                    className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 bg-white"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div>
+                  <label htmlFor="edit-med-form" className="block text-xs font-bold text-slate-700 mb-1">
+                    Form *
+                  </label>
+                  <input
+                    id="edit-med-form"
+                    type="text"
+                    list="med-form-options"
+                    required
+                    value={editMedForm}
+                    onChange={(e) => setEditMedForm(e.target.value)}
+                    className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 bg-white"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-med-unit" className="block text-xs font-bold text-slate-700 mb-1">
+                    Qty Type (Unit) *
+                  </label>
+                  <input
+                    id="edit-med-unit"
+                    type="text"
+                    list="med-unit-options"
+                    required
+                    value={editMedUnit}
+                    onChange={(e) => setEditMedUnit(e.target.value)}
+                    placeholder="tablet / bottle / pad / box"
+                    className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 bg-white"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-med-reorder" className="block text-xs font-bold text-slate-700 mb-1">
+                    Low Stock Alert At
+                  </label>
+                  <input
+                    id="edit-med-reorder"
+                    type="number"
+                    min={1}
+                    value={editReorderLevel}
+                    onChange={(e) => setEditReorderLevel(e.target.value)}
+                    className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 bg-white font-mono-num"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="edit-med-freq" className="block text-xs font-bold text-slate-700 mb-1">
+                  Default Frequency / Sig
+                </label>
+                <input
+                  id="edit-med-freq"
+                  type="text"
+                  value={editMedDefaultFreq}
+                  onChange={(e) => setEditMedDefaultFreq(e.target.value)}
+                  placeholder="e.g., 1 tablet every 12 hours for 7 days"
+                  className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 bg-white"
+                />
+              </div>
+
+              {confirmDeleteMed && (
+                <div className="border border-red-300 bg-red-50 p-3 flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs font-semibold text-red-800">
+                    Delete &ldquo;{editingMed.name}&rdquo; and its batch records from the catalog?
+                  </p>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteMed(false)}
+                      className="px-3 py-1.5 text-xs font-semibold border border-slate-300 bg-white cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSaving}
+                      onClick={() => handleDeleteMedicine(editingMed)}
+                      className="px-3 py-1.5 text-xs font-bold bg-red-600 hover:bg-red-700 text-white cursor-pointer"
+                    >
+                      Confirm Delete
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
 
-            <div className="flex items-center justify-between gap-2 px-5 py-3.5 bg-slate-100 border-t border-slate-200">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 bg-slate-100 border-t border-slate-200">
               <button
                 type="button"
-                onClick={() => {
-                  const medId = detailMedicineSummary.medicine.id;
-                  setDetailMedicineId(null);
-                  openBatchStockInWithMedicine(medId);
-                }}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold bg-[#0077C8] text-white hover:bg-[#0B3B8C] cursor-pointer"
+                onClick={() => setConfirmDeleteMed((v) => !v)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold border border-red-300 bg-white text-red-700 hover:bg-red-50 cursor-pointer"
               >
-                <PackagePlus className="w-4 h-4" />
-                <span>Stock In Batch</span>
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete Medicine</span>
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingMed(null)}
+                  className="px-4 py-2 text-xs font-semibold border border-slate-300 bg-white cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSaving}
+                  className="inline-flex items-center gap-1.5 px-5 py-2 text-xs font-bold bg-[#0B3B8C] text-white hover:bg-[#082d6b] cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>{isSaving ? 'Saving...' : 'Save Medicine Setup'}</span>
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Patient-Style Medicine Details View */}
+      {detailMedicineSummary && (
+        <div className="space-y-4">
+          <div className="bg-white border border-slate-300">
+            <div className="px-4 py-2.5 bg-[#0B3B8C] text-white flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setDetailMedicineId(null)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-bold bg-white/15 hover:bg-white/25 text-white cursor-pointer"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Medicine List</span>
+                </button>
+                <span className="font-mono-num text-sm font-bold text-blue-100">
+                  MED-{String(detailMedicineSummary.medicine.id).padStart(3, '0')}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => openEditMedicineModal(detailMedicineSummary.medicine)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-bold bg-white text-[#0B3B8C] hover:bg-blue-50 cursor-pointer"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  <span>Edit Medicine</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErrorMsg(null);
+                    setShowDeleteMedModal(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-bold bg-red-600 hover:bg-red-700 text-white cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete Medicine</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="p-5 grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
+              <div className="md:col-span-7 space-y-2">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <h1 className="text-2xl font-bold text-slate-900">
+                    {detailMedicineSummary.medicine.name}
+                  </h1>
+                  <span
+                    className={`inline-flex items-center px-2.5 py-0.5 text-xs font-bold border ${
+                      detailMedicineSummary.status === 'OUT_OF_STOCK'
+                        ? 'text-red-700 bg-red-50 border-red-200'
+                        : detailMedicineSummary.status === 'LOW_STOCK'
+                          ? 'text-amber-700 bg-amber-50 border-amber-200'
+                          : 'text-emerald-700 bg-emerald-50 border-emerald-200'
+                    }`}
+                  >
+                    {detailMedicineSummary.status === 'OUT_OF_STOCK'
+                      ? 'Out of Stock'
+                      : detailMedicineSummary.status === 'LOW_STOCK'
+                        ? 'Low Stock'
+                        : 'In Stock'}
+                  </span>
+                </div>
+
+                <p className="text-sm text-slate-700">
+                  {detailMedicineSummary.medicine.genericName && (
+                    <>
+                      <span>Generic: <strong className="text-slate-900">{detailMedicineSummary.medicine.genericName}</strong></span>
+                      <span className="mx-1.5">·</span>
+                    </>
+                  )}
+                  <span>Form: <strong className="text-slate-900">{detailMedicineSummary.medicine.form}</strong></span>
+                  <span className="mx-1.5">·</span>
+                  <span>Qty Type: <strong className="text-slate-900">{detailMedicineSummary.medicine.unit}</strong></span>
+                </p>
+
+                <div className="pt-1 text-sm text-slate-700">
+                  <span className="font-semibold text-slate-500">Default Frequency / Sig: </span>
+                  <span className="font-semibold text-[#0B3B8C]">
+                    {detailMedicineSummary.medicine.defaultFrequency || 'Not configured'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="md:col-span-5 bg-slate-50 border border-slate-200 p-3.5 text-xs space-y-1.5">
+                <div>
+                  <span className="font-semibold text-slate-500">Available Stock: </span>
+                  <span className="font-mono-num font-bold text-[#0B3B8C]">
+                    {detailMedicineSummary.nonExpiredRemaining} {detailMedicineSummary.medicine.unit}
+                  </span>
+                </div>
+                <div>
+                  <span className="font-semibold text-slate-500">Low Stock Alert At: </span>
+                  <span className="font-mono-num font-bold text-slate-900">
+                    {detailMedicineSummary.medicine.reorderLevel} {detailMedicineSummary.medicine.unit}
+                  </span>
+                </div>
+                <div>
+                  <span className="font-semibold text-slate-500">Stock Batches: </span>
+                  <span className="font-mono-num font-bold text-slate-900">
+                    {detailMedicineSummary.batches.length}
+                  </span>
+                </div>
+                {(detailMedicineSummary.nearExpiryCount > 0 || detailMedicineSummary.expiredCount > 0) && (
+                  <div className="pt-1 border-t border-slate-200 text-amber-700 font-semibold">
+                    {detailMedicineSummary.expiredCount > 0 && `${detailMedicineSummary.expiredCount} expired`}
+                    {detailMedicineSummary.expiredCount > 0 && detailMedicineSummary.nearExpiryCount > 0 && ' · '}
+                    {detailMedicineSummary.nearExpiryCount > 0 && `${detailMedicineSummary.nearExpiryCount} near expiry`}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="bg-white border border-slate-200">
+            <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-base font-bold text-[#0B3B8C]">
+                Stock Batches ({detailMedicineSummary.batches.length})
+              </h2>
+              {detailMedicineSummary.batches.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => openBatchStockInWithMedicine(detailMedicineSummary.medicine.id)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-[#0077C8] hover:bg-[#0B3B8C] text-white cursor-pointer"
+                >
+                  <PackagePlus className="w-4 h-4" />
+                  <span>Stock In Batch</span>
+                </button>
+              )}
+            </div>
+
+            {detailMedicineSummary.batches.length === 0 ? (
+              <div className="p-5 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => openBatchStockInWithMedicine(detailMedicineSummary.medicine.id)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold bg-[#0077C8] text-white hover:bg-[#0B3B8C] cursor-pointer"
+                >
+                  <PackagePlus className="w-4 h-4" />
+                  <span>Stock In Batch</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openEditMedicineModal(detailMedicineSummary.medicine)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold border border-[#0B3B8C] bg-white text-[#0B3B8C] hover:bg-blue-50 cursor-pointer"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  <span>Edit Medicine Setup</span>
+                </button>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-sm">
+                  <thead>
+                    <tr className="bg-slate-100 border-b border-slate-300 text-xs font-bold text-slate-700">
+                      <th className="py-2.5 px-3">Batch #</th>
+                      <th className="py-2.5 px-3">Remaining / Initial</th>
+                      <th className="py-2.5 px-3">Expiry Date</th>
+                      <th className="py-2.5 px-3">Status</th>
+                      <th className="py-2.5 px-3">Supplier</th>
+                      <th className="py-2.5 px-3 text-right">Recount</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {detailMedicineSummary.batches.map((b) => {
+                      const expStatus = getExpiryStatus(b.expiryDate);
+                      return (
+                        <tr key={b.id}>
+                          <td className="py-2.5 px-3 font-mono-num font-bold text-slate-900">
+                            {b.batchNumber}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-num">
+                            <span className="font-bold">{b.quantityRemaining}</span> /{' '}
+                            {b.quantityInitial}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-num">{b.expiryDate}</td>
+                          <td className="py-2.5 px-3">
+                            <span
+                              className={`text-xs font-semibold ${
+                                expStatus === 'EXPIRED'
+                                  ? 'text-red-700'
+                                  : expStatus === 'NEAR_EXPIRY'
+                                    ? 'text-amber-700'
+                                    : 'text-emerald-700'
+                              }`}
+                            >
+                              {expStatus === 'EXPIRED'
+                                ? 'Expired'
+                                : expStatus === 'NEAR_EXPIRY'
+                                  ? 'Near Expiry (≤90d)'
+                                  : 'Valid'}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-600">{b.supplier || '—'}</td>
+                          <td className="py-2.5 px-3 text-right">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setErrorMsg(null);
+                                setRecountBatch(b);
+                                setCountedQty(String(b.quantityRemaining));
+                                setRecountNotes('');
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-bold border border-slate-300 bg-white hover:bg-slate-100 cursor-pointer"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              <span>Recount</span>
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Delete Medicine Confirmation Modal */}
+      {showDeleteMedModal && detailMedicineSummary && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-[60] bg-slate-900/60 flex items-center justify-center p-4">
+          <div className="bg-white border-2 border-red-600 w-full max-w-md p-5 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <h2 className="text-base font-bold text-red-700">Delete Medicine Record</h2>
+              <button
+                type="button"
+                aria-label="Close delete medicine confirmation"
+                onClick={() => setShowDeleteMedModal(false)}
+                className="p-1 text-slate-500 hover:text-slate-900 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {errorMsg && (
+              <div role="alert" className="border border-red-300 bg-red-50 text-red-800 px-3 py-2 text-sm">
+                {errorMsg}
+              </div>
+            )}
+
+            <p className="text-sm text-slate-700">
+              Permanently delete{' '}
+              <span className="font-bold text-slate-900">
+                {detailMedicineSummary.medicine.name}
+              </span>{' '}
+              and all associated batch records from the medicine catalog?
+            </p>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowDeleteMedModal(false)}
+                className="px-4 py-2 text-xs font-semibold border border-slate-300 bg-white cursor-pointer"
+              >
+                Cancel
               </button>
               <button
                 type="button"
-                onClick={() => setDetailMedicineId(null)}
-                className="px-4 py-2 text-xs font-semibold border border-slate-300 bg-white cursor-pointer"
+                disabled={isSaving}
+                onClick={() => handleDeleteMedicine(detailMedicineSummary.medicine)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold bg-red-600 hover:bg-red-700 text-white cursor-pointer disabled:opacity-60"
               >
-                Close
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{isSaving ? 'Deleting...' : 'Confirm Delete'}</span>
               </button>
             </div>
           </div>
@@ -763,79 +1235,81 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         </div>
       )}
 
-      {/* Compact Filter Tabs & Search */}
-      <div className="bg-white border border-slate-200 px-4 py-2.5 flex flex-col md:flex-row md:items-center justify-between gap-3">
-        <div className="flex flex-wrap gap-1.5">
-          <button
-            type="button"
-            onClick={() => setActiveTab('catalog')}
-            className={`px-3 py-1.5 text-xs font-bold border cursor-pointer ${
-              activeTab === 'catalog'
-                ? 'bg-[#0B3B8C] text-white border-[#0B3B8C]'
-                : 'bg-white text-slate-700 border-slate-300'
-            }`}
-          >
-            All Medicines ({medicines.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('receipts')}
-            className={`px-3 py-1.5 text-xs font-bold border cursor-pointer ${
-              activeTab === 'receipts'
-                ? 'bg-[#0B3B8C] text-white border-[#0B3B8C]'
-                : 'bg-white text-slate-700 border-slate-300'
-            }`}
-          >
-            Batch Stock-In ({stockReceipts.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('low')}
-            className={`px-3 py-1.5 text-xs font-bold border cursor-pointer ${
-              activeTab === 'low'
-                ? 'bg-[#0B3B8C] text-white border-[#0B3B8C]'
-                : 'bg-white text-slate-700 border-slate-300'
-            }`}
-          >
-            Low / Out ({lowOrOutCount})
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('expiry')}
-            className={`px-3 py-1.5 text-xs font-bold border cursor-pointer ${
-              activeTab === 'expiry'
-                ? 'bg-[#0B3B8C] text-white border-[#0B3B8C]'
-                : 'bg-white text-slate-700 border-slate-300'
-            }`}
-          >
-            Near Expiry / Expired ({expiryAlertBatches.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('audits')}
-            className={`px-3 py-1.5 text-xs font-bold border cursor-pointer ${
-              activeTab === 'audits'
-                ? 'bg-[#0B3B8C] text-white border-[#0B3B8C]'
-                : 'bg-white text-slate-700 border-slate-300'
-            }`}
-          >
-            Stock Audits ({audits.length})
-          </button>
+      {/* Compact Filter Tabs & Search (only when browsing list, not inside Medicine Details) */}
+      {!detailMedicineSummary && (
+        <div className="bg-white border border-slate-200 px-4 py-2.5 flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              onClick={() => setActiveTab('catalog')}
+              className={`px-3 py-1.5 text-xs font-bold border cursor-pointer ${
+                activeTab === 'catalog'
+                  ? 'bg-[#0B3B8C] text-white border-[#0B3B8C]'
+                  : 'bg-white text-slate-700 border-slate-300'
+              }`}
+            >
+              All Medicines ({medicines.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('receipts')}
+              className={`px-3 py-1.5 text-xs font-bold border cursor-pointer ${
+                activeTab === 'receipts'
+                  ? 'bg-[#0B3B8C] text-white border-[#0B3B8C]'
+                  : 'bg-white text-slate-700 border-slate-300'
+              }`}
+            >
+              Batch Stock-In ({stockReceipts.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('low')}
+              className={`px-3 py-1.5 text-xs font-bold border cursor-pointer ${
+                activeTab === 'low'
+                  ? 'bg-[#0B3B8C] text-white border-[#0B3B8C]'
+                  : 'bg-white text-slate-700 border-slate-300'
+              }`}
+            >
+              Low / Out ({lowOrOutCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('expiry')}
+              className={`px-3 py-1.5 text-xs font-bold border cursor-pointer ${
+                activeTab === 'expiry'
+                  ? 'bg-[#0B3B8C] text-white border-[#0B3B8C]'
+                  : 'bg-white text-slate-700 border-slate-300'
+              }`}
+            >
+              Near Expiry / Expired ({expiryAlertBatches.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('audits')}
+              className={`px-3 py-1.5 text-xs font-bold border cursor-pointer ${
+                activeTab === 'audits'
+                  ? 'bg-[#0B3B8C] text-white border-[#0B3B8C]'
+                  : 'bg-white text-slate-700 border-slate-300'
+              }`}
+            >
+              Stock Audits ({audits.length})
+            </button>
+          </div>
+
+          {(activeTab === 'catalog' || activeTab === 'low') && (
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Filter medicine..."
+              className="w-full md:w-64 px-3 py-1.5 text-sm border border-slate-300"
+            />
+          )}
         </div>
+      )}
 
-        {(activeTab === 'catalog' || activeTab === 'low') && (
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Filter medicine..."
-            className="w-full md:w-64 px-3 py-1.5 text-sm border border-slate-300"
-          />
-        )}
-      </div>
-
-      {/* TAB 1: Compact List View of Medicines (Click Row -> Pop-up Batch Modal) */}
-      {(activeTab === 'catalog' || activeTab === 'low') && (
+      {/* TAB 1: Compact List View of Medicines (Click Row -> Patient-style Medicine Details View) */}
+      {!detailMedicineSummary && (activeTab === 'catalog' || activeTab === 'low') && (
         <div className="bg-white border border-slate-200 overflow-x-auto">
           {filteredSummaries.length === 0 ? (
             <div className="p-6 text-center text-sm text-slate-600">
@@ -846,7 +1320,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
               <thead>
                 <tr className="bg-slate-100 border-b border-slate-300 text-xs font-bold text-slate-700">
                   <th className="py-2.5 px-3">Medicine Name</th>
-                  <th className="py-2.5 px-3">Form</th>
+                  <th className="py-2.5 px-3">Form / Qty Type</th>
                   <th className="py-2.5 px-3 text-right">Available Qty</th>
                   <th className="py-2.5 px-3 text-right">Reorder At</th>
                   <th className="py-2.5 px-3">Status</th>
@@ -857,12 +1331,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
               <tbody className="divide-y divide-slate-200">
                 {filteredSummaries.map(
                   ({ medicine, batches: medBatches, nonExpiredRemaining, status, nearExpiryCount, expiredCount }) => {
-                    const isSelected = detailMedicineId === medicine.id;
                     return (
                       <tr
                         key={medicine.id}
                         onClick={() => setDetailMedicineId(medicine.id)}
-                        className={`cursor-pointer ${isSelected ? 'bg-blue-50/70' : 'hover:bg-slate-50'}`}
+                        className="cursor-pointer hover:bg-blue-50/50 transition-colors"
                       >
                         <td className="py-2.5 px-3">
                           <span className="font-bold text-[#0B3B8C] hover:underline">
@@ -874,14 +1347,19 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                             </span>
                           )}
                         </td>
-                        <td className="py-2.5 px-3 text-slate-700">{medicine.form}</td>
-                        <td className="py-2.5 px-3 text-right font-mono-num font-bold text-[#0B3B8C]">
+                        <td className="py-2.5 px-3 text-slate-700">
+                          <span className="font-medium">{medicine.form}</span>
+                          <span className="ml-1.5 px-1.5 py-0.5 text-[11px] font-semibold bg-slate-100 border border-slate-300 text-slate-700">
+                            {medicine.unit}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono-num font-bold text-[#0B3B8C] whitespace-nowrap">
                           {nonExpiredRemaining} {medicine.unit}
                         </td>
-                        <td className="py-2.5 px-3 text-right font-mono-num text-slate-600">
+                        <td className="py-2.5 px-3 text-right font-mono-num text-slate-600 whitespace-nowrap">
                           {medicine.reorderLevel}
                         </td>
-                        <td className="py-2.5 px-3">
+                        <td className="py-2.5 px-3 whitespace-nowrap">
                           <span
                             className={`text-xs font-bold ${
                               status === 'OUT_OF_STOCK'
@@ -903,20 +1381,21 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                             </span>
                           )}
                         </td>
-                        <td className="py-2.5 px-3 font-mono-num text-xs text-slate-600">
+                        <td className="py-2.5 px-3 font-mono-num text-xs text-slate-600 whitespace-nowrap">
                           {medBatches.length} batch{medBatches.length === 1 ? '' : 'es'}
                         </td>
                         <td className="py-2.5 px-3 text-right whitespace-nowrap">
                           <button
                             type="button"
+                            aria-label={`Open ${medicine.name}`}
                             onClick={(e) => {
                               e.stopPropagation();
                               setDetailMedicineId(medicine.id);
                             }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold border border-[#0B3B8C] text-[#0B3B8C] bg-white hover:bg-blue-50 mr-1.5 cursor-pointer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold bg-[#0B3B8C] text-white hover:bg-[#082d6b] mr-1.5 cursor-pointer"
                           >
-                            <Eye className="w-3 h-3" />
-                            <span>Batches</span>
+                            <FileText className="w-3.5 h-3.5" />
+                            <span>Open</span>
                           </button>
                           <button
                             type="button"
@@ -941,7 +1420,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       )}
 
       {/* TAB 2: SAP B1-Inspired Batch Stock-In List + Pop-up Modals */}
-      {activeTab === 'receipts' && (
+      {!detailMedicineSummary && activeTab === 'receipts' && (
         <div className="bg-white border border-slate-200 overflow-x-auto">
           {stockReceipts.length === 0 ? (
             <div className="p-8 text-center text-sm text-slate-600">
@@ -1347,7 +1826,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       )}
 
       {/* TAB 3: Expiry Alerts */}
-      {activeTab === 'expiry' && (
+      {!detailMedicineSummary && activeTab === 'expiry' && (
         <div className="bg-white border border-slate-200 overflow-x-auto">
           {expiryAlertBatches.length === 0 ? (
             <div className="p-6 text-center text-sm text-slate-600">
@@ -1395,7 +1874,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       )}
 
       {/* TAB 4: Stock Audits */}
-      {activeTab === 'audits' && (
+      {!detailMedicineSummary && activeTab === 'audits' && (
         <div className="bg-white border border-slate-200 overflow-x-auto">
           {audits.length === 0 ? (
             <div className="p-6 text-center text-sm text-slate-600">

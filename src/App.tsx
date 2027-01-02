@@ -20,7 +20,6 @@ import {
   getExpiryStatus,
   getKioskModeFromSearch,
   getStockStatus,
-  groupPatientsWithLatestVisit,
 } from './utils/clinicLogic.ts';
 import { SignedOutScreen } from './components/SignedOutScreen.tsx';
 import { Sidebar, type NavSection } from './components/Sidebar.tsx';
@@ -179,14 +178,6 @@ export default function App() {
     [worklist.patients, selectedVisit],
   );
 
-  const queueWaitingCount = useMemo(
-    () =>
-      groupPatientsWithLatestVisit(worklist.patients, worklist.visits).filter(
-        ({ latestVisit }) => latestVisit.status !== 'Consultation Completed',
-      ).length,
-    [worklist.patients, worklist.visits],
-  );
-
   const lowStockCount = useMemo(() => {
     let alerts = 0;
     for (const m of inventory.medicines) {
@@ -274,7 +265,6 @@ export default function App() {
         userName={user.displayName ?? clinicProfile.doctorName}
         userRole={user.role}
         onSignOut={handleSignOut}
-        queueCount={queueWaitingCount}
         lowStockCount={lowStockCount}
         scheduledRemindersCount={scheduledRemindersCount}
         clinicProfile={clinicProfile}
@@ -294,9 +284,6 @@ export default function App() {
             </button>
 
             <div className="min-w-0">
-              <div className="text-xs font-semibold text-slate-500 truncate">
-                {clinicProfile.clinicName || 'Doc AL Clinics'}
-              </div>
               <div className="text-sm sm:text-base text-[#0B3B8C] font-bold truncate">
                 {currentSectionTitle}
               </div>
@@ -338,6 +325,7 @@ export default function App() {
                 (d) => d.patientId === selectedPatient.id,
               )}
               rxTemplates={worklist.rxTemplates}
+              medicines={inventory.medicines}
               clinicProfile={clinicProfile}
               onSelectVisit={(visitId) => setSelectedVisitId(visitId)}
               onOpenDispense={(target) => {
@@ -387,6 +375,7 @@ export default function App() {
           ) : activeSection === 'templates' ? (
             <RxTemplatesView
               templates={worklist.rxTemplates}
+              medicines={inventory.medicines}
               onRefresh={loadAllClinicData}
             />
           ) : activeSection === 'inventory' ? (

@@ -29,7 +29,6 @@ export const PatientWorklistView: React.FC<PatientWorklistViewProps> = ({
   onOpenNewRegistration,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
-  const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [modeFilter, setModeFilter] = useState<string>('ALL');
 
   const uniquePatientRows = useMemo(
@@ -39,7 +38,6 @@ export const PatientWorklistView: React.FC<PatientWorklistViewProps> = ({
 
   const filteredRows = useMemo(() => {
     return uniquePatientRows.filter(({ patient, latestVisit }) => {
-      if (statusFilter !== 'ALL' && latestVisit.status !== statusFilter) return false;
       const isHmo = latestVisit.visitMode === 'HMO' || patient.isHmoRegistered;
       if (modeFilter === 'HMO' && !isHmo) return false;
       if (modeFilter === 'WALK_IN' && isHmo) return false;
@@ -60,14 +58,8 @@ export const PatientWorklistView: React.FC<PatientWorklistViewProps> = ({
 
       return true;
     });
-  }, [uniquePatientRows, statusFilter, modeFilter, searchTerm]);
+  }, [uniquePatientRows, modeFilter, searchTerm]);
 
-  const arrivedCount = uniquePatientRows.filter(
-    ({ latestVisit }) => latestVisit.status === 'Arrived' || latestVisit.status === 'Registered',
-  ).length;
-  const completedCount = uniquePatientRows.filter(
-    ({ latestVisit }) => latestVisit.status === 'Consultation Completed',
-  ).length;
   const hmoCount = uniquePatientRows.filter(
     ({ patient, latestVisit }) => latestVisit.visitMode === 'HMO' || patient.isHmoRegistered,
   ).length;
@@ -79,7 +71,7 @@ export const PatientWorklistView: React.FC<PatientWorklistViewProps> = ({
         <div>
           <h1 className="text-2xl font-bold text-[#0B3B8C]">Patient List</h1>
           <p className="text-sm text-slate-600 mt-0.5">
-            {uniquePatientRows.length} Total · {arrivedCount} Waiting · {completedCount} Completed · {hmoCount} HMO
+            {uniquePatientRows.length} Total · {hmoCount} HMO
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
@@ -96,7 +88,7 @@ export const PatientWorklistView: React.FC<PatientWorklistViewProps> = ({
 
       {/* Compact Filters */}
       <div className="bg-white border border-slate-200 p-3.5 grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-        <div className="md:col-span-6">
+        <div className="md:col-span-8">
           <label htmlFor="worklist-search" className="block text-xs font-bold text-slate-700 mb-1">
             Search Patient / Patient No.
           </label>
@@ -113,24 +105,7 @@ export const PatientWorklistView: React.FC<PatientWorklistViewProps> = ({
           </div>
         </div>
 
-        <div className="md:col-span-3">
-          <label htmlFor="status-filter" className="block text-xs font-bold text-slate-700 mb-1">
-            Visit Status
-          </label>
-          <select
-            id="status-filter"
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
-            className="w-full px-3 py-2 text-sm border border-slate-300 bg-white text-slate-900 focus:outline-none focus:border-[#0B3B8C]"
-          >
-            <option value="ALL">All Statuses</option>
-            <option value="Arrived">Arrived</option>
-            <option value="In Consultation">In Consultation</option>
-            <option value="Consultation Completed">Consultation Completed</option>
-          </select>
-        </div>
-
-        <div className="md:col-span-3">
+        <div className="md:col-span-4">
           <label htmlFor="mode-filter" className="block text-xs font-bold text-slate-700 mb-1">
             Type
           </label>
@@ -173,7 +148,6 @@ export const PatientWorklistView: React.FC<PatientWorklistViewProps> = ({
                 <th className="py-2.5 px-2.5 lg:px-3 whitespace-nowrap">Patient No.</th>
                 <th className="py-2.5 px-2.5 lg:px-3">Patient Name</th>
                 <th className="py-2.5 px-2.5 lg:px-3 whitespace-nowrap">HMO</th>
-                <th className="py-2.5 px-2.5 lg:px-3 whitespace-nowrap">Status</th>
                 <th className="py-2.5 px-2.5 lg:px-3 whitespace-nowrap">Sex / Age</th>
                 <th className="hidden lg:table-cell py-2.5 px-3 whitespace-nowrap">Latest Visit</th>
                 <th className="py-2.5 px-2.5 lg:px-3 text-right whitespace-nowrap">Action</th>
@@ -223,19 +197,6 @@ export const PatientWorklistView: React.FC<PatientWorklistViewProps> = ({
                       ) : (
                         <span className="text-xs text-slate-400">—</span>
                       )}
-                    </td>
-                    <td className="py-2.5 px-2.5 lg:px-3">
-                      <span
-                        className={`text-xs font-semibold ${
-                          latestVisit.status === 'Consultation Completed'
-                            ? 'text-emerald-700'
-                            : latestVisit.status === 'In Consultation'
-                              ? 'text-[#0077C8]'
-                              : 'text-amber-700'
-                        }`}
-                      >
-                        {latestVisit.status}
-                      </span>
                     </td>
                     <td className="py-2.5 px-2.5 lg:px-3 text-xs sm:text-sm text-slate-700 whitespace-nowrap">
                       {patient.gender} · <span className="font-mono-num">{age.label}</span>

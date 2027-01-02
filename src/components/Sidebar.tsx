@@ -32,7 +32,6 @@ interface SidebarProps {
   userName: string;
   userRole: string;
   onSignOut: () => void;
-  queueCount: number;
   lowStockCount: number;
   scheduledRemindersCount: number;
   clinicProfile?: ClinicPublicProfile | null;
@@ -61,7 +60,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   userName,
   userRole,
   onSignOut,
-  queueCount,
   lowStockCount,
   scheduledRemindersCount,
   clinicProfile,
@@ -126,15 +124,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     <Icon className="w-4 h-4 shrink-0" />
                     <span>{item.label}</span>
                   </span>
-                  {item.id === 'worklist' && queueCount > 0 && (
-                    <span
-                      className={`font-mono-num text-xs font-bold px-2 py-0.5 ${
-                        isActive ? 'bg-[#0B3B8C] text-white' : 'bg-[#0077C8] text-white'
-                      }`}
-                    >
-                      {queueCount}
-                    </span>
-                  )}
                   {item.id === 'inventory' && lowStockCount > 0 && (
                     <span
                       className={`font-mono-num text-xs font-bold px-2 py-0.5 ${

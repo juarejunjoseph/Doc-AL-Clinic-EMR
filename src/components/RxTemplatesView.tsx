@@ -1,23 +1,40 @@
 import React, { useMemo, useState } from 'react';
 import { Pencil, Plus, Save, Trash2, X } from 'lucide-react';
-import type { PrescriptionLineItem, RxTemplateRecord } from '../types/clinic.ts';
+import type { MedicineRecord, PrescriptionLineItem, RxTemplateRecord } from '../types/clinic.ts';
+import {
+  applyMedicineSelectionToRxRow,
+  filterMedicinesForPrescription,
+} from '../utils/clinicLogic.ts';
 import { authFetch } from '../lib/authClient.ts';
+import { QTY_TYPE_OPTIONS } from './InventoryView.tsx';
 
 interface RxTemplatesViewProps {
   templates: RxTemplateRecord[];
+  medicines?: MedicineRecord[];
   onRefresh: () => Promise<void>;
 }
 
-export const RxTemplatesView: React.FC<RxTemplatesViewProps> = ({ templates, onRefresh }) => {
+const createEmptyTemplateRow = (): PrescriptionLineItem => ({
+  medicineName: '',
+  frequency: '',
+  quantity: '1',
+  quantityUnit: '',
+  medicineId: null,
+});
+
+export const RxTemplatesView: React.FC<RxTemplatesViewProps> = ({
+  templates,
+  medicines = [],
+  onRefresh,
+}) => {
   const [search, setSearch] = useState('');
   const [editingId, setEditingId] = useState<number | 'new' | null>(null);
   const [name, setName] = useState('');
   const [category, setCategory] = useState('General');
   const [diagnosis, setDiagnosis] = useState('');
   const [otherInstructions, setOtherInstructions] = useState('');
-  const [items, setItems] = useState<PrescriptionLineItem[]>([
-    { medicineName: '', frequency: '', quantity: '' },
-  ]);
+  const [items, setItems] = useState<PrescriptionLineItem[]>([createEmptyTemplateRow()]);
+  const [activePreviewRow, setActivePreviewRow] = useState<number | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -39,7 +56,8 @@ export const RxTemplatesView: React.FC<RxTemplatesViewProps> = ({ templates, onR
     setCategory('General');
     setDiagnosis('');
     setOtherInstructions('');
-    setItems([{ medicineName: '', frequency: '', quantity: '' }]);
+    setItems([createEmptyTemplateRow()]);
+    setActivePreviewRow(null);
     setNotice(null);
     setErrorMsg(null);
   };
@@ -52,9 +70,14 @@ export const RxTemplatesView: React.FC<RxTemplatesViewProps> = ({ templates, onR
     setOtherInstructions(tpl.otherInstructions ?? '');
     setItems(
       tpl.items.length > 0
-        ? tpl.items.map((item) => ({ ...item }))
-        : [{ medicineName: '', frequency: '', quantity: '' }],
+        ? tpl.items.map((item) => ({
+            ...item,
+            quantity: item.quantity || '1',
+            quantityUnit: item.quantityUnit ?? '',
+          }))
+        : [createEmptyTemplateRow()],
     );
+    setActivePreviewRow(null);
     setNotice(null);
     setErrorMsg(null);
   };
@@ -290,83 +313,153 @@ export const RxTemplatesView: React.FC<RxTemplatesViewProps> = ({ templates, onR
               </div>
 
               {/* SAP-style Line Items Table */}
-              <div className="border border-slate-300 overflow-x-auto">
+              <datalist id="tpl-qty-type-options">
+                {QTY_TYPE_OPTIONS.map((opt) => (
+                  <option key={opt} value={opt} />
+                ))}
+              </datalist>
+              <div className="border border-slate-300 overflow-visible">
                 <table className="w-full text-left border-collapse text-sm">
                   <thead>
                     <tr className="bg-slate-100 border-b border-slate-300 text-xs font-bold text-slate-700">
                       <th className="py-2 px-2.5 w-10">#</th>
-                      <th className="py-2 px-2.5">Medicine Name & Strength</th>
+                      <th className="py-2 px-2.5">Medicine Name &amp; Strength</th>
                       <th className="py-2 px-2.5">Sig / Frequency</th>
-                      <th className="py-2 px-2.5 w-28">Qty</th>
+                      <th className="py-2 px-2.5 w-20">Qty</th>
+                      <th className="py-2 px-2.5 w-28">Qty Type</th>
                       <th className="py-2 px-2.5 w-12 text-center">Del</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200">
-                    {items.map((row, idx) => (
-                      <tr key={idx}>
-                        <td className="py-1.5 px-2.5 font-mono-num text-xs text-slate-500">{idx + 1}</td>
-                        <td className="py-1.5 px-2">
-                          <input
-                            type="text"
-                            placeholder="Medicine name & dose"
-                            value={row.medicineName}
-                            onChange={(e) =>
-                              setItems((prev) =>
-                                prev.map((r, i) => (i === idx ? { ...r, medicineName: e.target.value } : r)),
-                              )
-                            }
-                            className="w-full px-2 py-1 text-sm border border-slate-300"
-                          />
-                        </td>
-                        <td className="py-1.5 px-2">
-                          <input
-                            type="text"
-                            placeholder="Frequency / Sig"
-                            value={row.frequency}
-                            onChange={(e) =>
-                              setItems((prev) =>
-                                prev.map((r, i) => (i === idx ? { ...r, frequency: e.target.value } : r)),
-                              )
-                            }
-                            className="w-full px-2 py-1 text-sm border border-slate-300"
-                          />
-                        </td>
-                        <td className="py-1.5 px-2">
-                          <input
-                            type="text"
-                            placeholder="Qty"
-                            value={row.quantity}
-                            onChange={(e) =>
-                              setItems((prev) =>
-                                prev.map((r, i) => (i === idx ? { ...r, quantity: e.target.value } : r)),
-                              )
-                            }
-                            className="w-full px-2 py-1 text-sm border border-slate-300 font-mono-num"
-                          />
-                        </td>
-                        <td className="py-1.5 px-2 text-center">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setItems((prev) =>
-                                prev.length <= 1 ? prev : prev.filter((_, i) => i !== idx),
-                              )
-                            }
-                            className="p-1 text-red-600 hover:bg-red-50 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
+                    {items.map((row, idx) => {
+                      const matches =
+                        activePreviewRow === idx
+                          ? filterMedicinesForPrescription(medicines, row.medicineName, 8)
+                          : [];
+
+                      return (
+                        <tr key={idx}>
+                          <td className="py-1.5 px-2.5 font-mono-num text-xs text-slate-500">{idx + 1}</td>
+                          <td className="py-1.5 px-2 relative">
+                            <input
+                              type="text"
+                              autoComplete="off"
+                              placeholder="Type medicine keyword..."
+                              value={row.medicineName}
+                              onFocus={() => setActivePreviewRow(idx)}
+                              onBlur={() => {
+                                setTimeout(() => {
+                                  setActivePreviewRow((curr) => (curr === idx ? null : curr));
+                                }, 150);
+                              }}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setItems((prev) =>
+                                  prev.map((r, i) =>
+                                    i === idx ? { ...r, medicineName: val, medicineId: null } : r,
+                                  ),
+                                );
+                                setActivePreviewRow(idx);
+                              }}
+                              className="w-full px-2 py-1 text-sm border border-slate-300"
+                            />
+                            {activePreviewRow === idx && matches.length > 0 && (
+                              <div className="absolute left-2 right-2 top-full z-40 bg-white border border-[#0B3B8C] shadow-lg max-h-56 overflow-y-auto divide-y divide-slate-200">
+                                {matches.map((med) => (
+                                  <button
+                                    key={med.id}
+                                    type="button"
+                                    onMouseDown={(e) => {
+                                      e.preventDefault();
+                                      setItems((prev) =>
+                                        prev.map((r, i) =>
+                                          i === idx ? applyMedicineSelectionToRxRow(r, med) : r,
+                                        ),
+                                      );
+                                      setActivePreviewRow(null);
+                                    }}
+                                    className="w-full text-left px-2.5 py-1.5 bg-white hover:bg-blue-50 cursor-pointer"
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="text-xs font-bold text-[#0B3B8C]">{med.name}</span>
+                                      <span className="text-[11px] font-semibold px-1.5 py-0.5 bg-slate-100 border border-slate-300 text-slate-700">
+                                        {med.unit}
+                                      </span>
+                                    </div>
+                                    {med.defaultFrequency && (
+                                      <p className="text-[11px] text-slate-600 truncate">
+                                        Sig: {med.defaultFrequency}
+                                      </p>
+                                    )}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-1.5 px-2">
+                            <input
+                              type="text"
+                              placeholder="Frequency / Sig"
+                              value={row.frequency}
+                              onChange={(e) =>
+                                setItems((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, frequency: e.target.value } : r)),
+                                )
+                              }
+                              className="w-full px-2 py-1 text-sm border border-slate-300"
+                            />
+                          </td>
+                          <td className="py-1.5 px-2">
+                            <input
+                              type="text"
+                              placeholder="1"
+                              value={row.quantity}
+                              onChange={(e) =>
+                                setItems((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, quantity: e.target.value } : r)),
+                                )
+                              }
+                              className="w-full px-2 py-1 text-sm border border-slate-300 font-mono-num"
+                            />
+                          </td>
+                          <td className="py-1.5 px-2">
+                            <input
+                              type="text"
+                              list="tpl-qty-type-options"
+                              placeholder="tablet / bottle"
+                              value={row.quantityUnit ?? ''}
+                              onChange={(e) =>
+                                setItems((prev) =>
+                                  prev.map((r, i) =>
+                                    i === idx ? { ...r, quantityUnit: e.target.value } : r,
+                                  ),
+                                )
+                              }
+                              className="w-full px-2 py-1 text-sm border border-slate-300"
+                            />
+                          </td>
+                          <td className="py-1.5 px-2 text-center">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setItems((prev) =>
+                                  prev.length <= 1 ? prev : prev.filter((_, i) => i !== idx),
+                                )
+                              }
+                              className="p-1 text-red-600 hover:bg-red-50 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
                 <div className="bg-slate-50 border-t border-slate-200 px-3 py-1.5">
                   <button
                     type="button"
-                    onClick={() =>
-                      setItems((prev) => [...prev, { medicineName: '', frequency: '', quantity: '' }])
-                    }
+                    onClick={() => setItems((prev) => [...prev, createEmptyTemplateRow()])}
                     className="text-xs font-bold text-[#0B3B8C] hover:underline cursor-pointer"
                   >
                     + Add Medicine Row

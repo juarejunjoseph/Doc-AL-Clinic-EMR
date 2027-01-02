@@ -8,10 +8,13 @@ import {
   Clock,
   FileUp,
   MapPin,
+  Search,
   ShieldCheck,
   Stethoscope,
   Trash2,
+  UserCheck,
   UserPlus,
+  X,
 } from 'lucide-react';
 import {
   BLOOD_TYPES,
@@ -23,6 +26,7 @@ import type { ClinicPublicProfile, PatientRecord } from '../types/clinic.ts';
 import {
   calculateAgeFromBirthday,
   calculateBmi,
+  filterExistingPatientsForFollowUp,
 } from '../utils/clinicLogic.ts';
 import { authFetch } from '../lib/authClient.ts';
 import { fileToCompactDataUrl } from '../lib/fileUtils.ts';
@@ -47,6 +51,16 @@ interface PendingScan {
   previewDataUrl: string | null;
 }
 
+interface FollowUpSearchCandidate {
+  id: number;
+  mrn: string;
+  firstName: string;
+  lastName: string;
+  gender: string;
+  ageLabel: string;
+  subtitle: string;
+}
+
 const REGISTRATION_STEPS = [
   { step: 1, title: 'Purpose & Clinic' },
   { step: 2, title: 'Patient Info' },
@@ -66,7 +80,7 @@ export const FrontDeskKioskView: React.FC<FrontDeskKioskViewProps> = ({
   onRegistrationComplete,
 }) => {
   const activeDoctorName = clinicProfile?.doctorName || DOCTOR_PROFILE.name;
-  const activeDoctorCredentials = clinicProfile?.doctorCredentials || DOCTOR_PROFILE.credentials;
+  const activeDoctorCredentials = clinicProfile?.doctorCredentials ?? DOCTOR_PROFILE.credentials;
   const activeDoctorSpecialty = clinicProfile?.doctorSpecialty || DOCTOR_PROFILE.specialty;
   const activeDoctorLicense = clinicProfile?.doctorLicenseNumber || DOCTOR_PROFILE.licenseNumber;
   const activeCity = clinicProfile?.clinicCity || DOCTOR_PROFILE.city;
@@ -78,12 +92,25 @@ export const FrontDeskKioskView: React.FC<FrontDeskKioskViewProps> = ({
   const [showForm, setShowForm] = useState(initialShowForm);
   const [currentStep, setCurrentStep] = useState<number>(1);
   const [maxVisitedStep, setMaxVisitedStep] = useState<number>(1);
+  const [isFollowUpMode, setIsFollowUpMode] = useState<boolean>(false);
+  const [isFollowUpModalOpen, setIsFollowUpModalOpen] = useState<boolean>(false);
+  const [followUpSearchQuery, setFollowUpSearchQuery] = useState<string>('');
+  const [pendingFollowUpPatientId, setPendingFollowUpPatientId] = useState<string>('');
+  const [selectedFollowUpCandidate, setSelectedFollowUpCandidate] = useState<FollowUpSearchCandidate | null>(null);
+  const [publicSearchResults, setPublicSearchResults] = useState<FollowUpSearchCandidate[]>([]);
+  const [isSearchingPublic, setIsSearchingPublic] = useState<boolean>(false);
 
   useEffect(() => {
     setShowForm(initialShowForm);
     if (initialShowForm) {
       setCurrentStep(1);
       setMaxVisitedStep(1);
+      setIsFollowUpMode(false);
+      setIsFollowUpModalOpen(false);
+      setFollowUpSearchQuery('');
+      setPendingFollowUpPatientId('');
+      setSelectedFollowUpCandidate(null);
+      setPublicSearchResults([]);
     }
   }, [initialShowForm]);
 
@@ -146,6 +173,113 @@ export const FrontDeskKioskView: React.FC<FrontDeskKioskViewProps> = ({
   const computedAge = useMemo(() => calculateAgeFromBirthday(birthday), [birthday]);
   const computedBmi = useMemo(() => calculateBmi(heightCm, weightKg), [heightCm, weightKg]);
 
+  useEffect(() => {
+    if (!isFollowUpModalOpen || !isPublicMode) {
+      return;
+    }
+
+    const trimmed = followUpSearchQuery.trim();
+    if (trimmed.length < 2) {
+      setPublicSearchResults([]);
+      setIsSearchingPublic(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setIsSearchingPublic(true);
+    const timer = setTimeout(async () => {
+      try {
+        const params = new URLSearchParams({ q: trimmed });
+        if (clinicUid) params.set('clinic', clinicUid);
+        const res = await fetch(`/api/public/patients/search?${params.toString()}`, {
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          setPublicSearchResults([]);
+          return;
+        }
+        const data = await res.json();
+        const rows = Array.isArray(data.patients) ? data.patients : [];
+        setPublicSearchResults(
+          rows.map(
+            (p: {
+              id: number;
+              mrn: string;
+              firstName: string;
+              lastName: string;
+              gender: string;
+              ageLabel: string;
+              maskedContact: string;
+            }) => ({
+              id: Number(p.id),
+              mrn: String(p.mrn),
+              firstName: String(p.firstName),
+              lastName: String(p.lastName),
+              gender: String(p.gender),
+              ageLabel: String(p.ageLabel || '—'),
+              subtitle: `${p.ageLabel || '—'} · ${p.gender} · ${p.maskedContact}`,
+            }),
+          ),
+        );
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        setPublicSearchResults([]);
+      } finally {
+        setIsSearchingPublic(false);
+      }
+    }, 180);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [isFollowUpModalOpen, isPublicMode, followUpSearchQuery, clinicUid]);
+
+  const followUpSearchResults: FollowUpSearchCandidate[] = useMemo(() => {
+    if (isPublicMode) {
+      return publicSearchResults;
+    }
+    return filterExistingPatientsForFollowUp(existingPatients, followUpSearchQuery, 12).map((p) => {
+      const ageLabel = calculateAgeFromBirthday(p.birthday).label;
+      return {
+        id: p.id,
+        mrn: p.mrn,
+        firstName: p.firstName,
+        lastName: p.lastName,
+        gender: p.gender,
+        ageLabel,
+        subtitle: `${ageLabel} · ${p.gender} · ${p.contactNumber} · ${p.address}`,
+      };
+    });
+  }, [isPublicMode, publicSearchResults, existingPatients, followUpSearchQuery]);
+
+  const pendingFollowUpPatient = useMemo(
+    () =>
+      followUpSearchResults.find((p) => String(p.id) === pendingFollowUpPatientId) ??
+      (selectedFollowUpCandidate && String(selectedFollowUpCandidate.id) === pendingFollowUpPatientId
+        ? selectedFollowUpCandidate
+        : null),
+    [followUpSearchResults, pendingFollowUpPatientId, selectedFollowUpCandidate],
+  );
+
+  const activeFollowUpPatient: FollowUpSearchCandidate | null = useMemo(() => {
+    if (selectedFollowUpCandidate && String(selectedFollowUpCandidate.id) === selectedExistingId) {
+      return selectedFollowUpCandidate;
+    }
+    const found = existingPatients.find((p) => String(p.id) === selectedExistingId);
+    if (!found) return null;
+    const ageLabel = calculateAgeFromBirthday(found.birthday).label;
+    return {
+      id: found.id,
+      mrn: found.mrn,
+      firstName: found.firstName,
+      lastName: found.lastName,
+      gender: found.gender,
+      ageLabel,
+      subtitle: `${ageLabel} · ${found.gender} · ${found.contactNumber}`,
+    };
+  }, [selectedFollowUpCandidate, existingPatients, selectedExistingId]);
+
   const handleSelectReturningPatient = (patientIdStr: string) => {
     setSelectedExistingId(patientIdStr);
     if (!patientIdStr) return;
@@ -174,12 +308,19 @@ export const FrontDeskKioskView: React.FC<FrontDeskKioskViewProps> = ({
       if (found.hmoProvider) setHmoProvider(found.hmoProvider);
       setHmoIdNumber(found.hmoIdNumber ?? '');
     } else {
+      setVisitMode('WALK_IN');
       setHmoIdNumber('');
     }
   };
 
   const resetForm = () => {
     setSelectedExistingId('');
+    setIsFollowUpMode(false);
+    setIsFollowUpModalOpen(false);
+    setFollowUpSearchQuery('');
+    setPendingFollowUpPatientId('');
+    setSelectedFollowUpCandidate(null);
+    setPublicSearchResults([]);
     setHmoIdNumber('');
     setFirstName('');
     setLastName('');
@@ -212,6 +353,34 @@ export const FrontDeskKioskView: React.FC<FrontDeskKioskViewProps> = ({
     setErrorMsg(null);
     setCurrentStep(1);
     setMaxVisitedStep(1);
+  };
+
+  const openFollowUpModal = () => {
+    setFollowUpSearchQuery('');
+    setPublicSearchResults([]);
+    setPendingFollowUpPatientId(selectedExistingId || '');
+    setIsFollowUpModalOpen(true);
+  };
+
+  const handleConfirmFollowUp = () => {
+    if (!pendingFollowUpPatient) return;
+    setSelectedFollowUpCandidate(pendingFollowUpPatient);
+    if (isPublicMode) {
+      setSelectedExistingId(String(pendingFollowUpPatient.id));
+    } else {
+      handleSelectReturningPatient(String(pendingFollowUpPatient.id));
+    }
+    setPurpose('CONSULTATION');
+    setIsFollowUpMode(true);
+    setIsFollowUpModalOpen(false);
+    setErrorMsg(null);
+    setShowForm(true);
+    setCurrentStep(4);
+    setMaxVisitedStep(5);
+  };
+
+  const handleClearFollowUp = () => {
+    resetForm();
   };
 
   const handleScanFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -261,10 +430,12 @@ export const FrontDeskKioskView: React.FC<FrontDeskKioskViewProps> = ({
 
   const handlePrevStep = () => {
     setErrorMsg(null);
-    setCurrentStep((prev) => Math.max(1, prev - 1));
+    const minStep = isFollowUpMode ? 4 : 1;
+    setCurrentStep((prev) => Math.max(minStep, prev - 1));
   };
 
   const handleStepCircleClick = (targetStep: number) => {
+    if (isFollowUpMode && targetStep < 4) return;
     if (targetStep > currentStep && currentStep === 2 && !validateStep2()) {
       return;
     }
@@ -283,7 +454,7 @@ export const FrontDeskKioskView: React.FC<FrontDeskKioskViewProps> = ({
     }
     setErrorMsg(null);
 
-    if (!validateStep2()) {
+    if (!(isFollowUpMode && selectedExistingId) && !validateStep2()) {
       setCurrentStep(2);
       return;
     }
@@ -291,7 +462,8 @@ export const FrontDeskKioskView: React.FC<FrontDeskKioskViewProps> = ({
     setIsSubmitting(true);
     try {
       const payload = {
-        existingPatientId: !isPublicMode && selectedExistingId ? Number(selectedExistingId) : null,
+        existingPatientId: selectedExistingId ? Number(selectedExistingId) : null,
+        preserveExistingProfile: isFollowUpMode && Boolean(selectedExistingId),
         clinicUid: isPublicMode ? clinicUid : undefined,
         firstName,
         lastName,
@@ -367,32 +539,58 @@ export const FrontDeskKioskView: React.FC<FrontDeskKioskViewProps> = ({
 
   if (completedReceipt) {
     return (
-      <div className="bg-white border border-slate-200 p-8 max-w-2xl mx-auto my-6 text-center">
-        <CheckCircle2 className="w-14 h-14 text-emerald-600 mx-auto mb-4" />
-        <h2 className="text-2xl font-bold text-[#0B3B8C]">Patient Registered in Queue</h2>
-        <p className="text-lg text-slate-800 font-semibold mt-2">{completedReceipt.patientName}</p>
-        <div className="mt-4 inline-grid grid-cols-2 gap-4 border border-slate-200 bg-slate-50 px-6 py-4 text-left">
-          <div>
-            <p className="text-xs font-semibold text-slate-500">Patient MRN</p>
-            <p className="font-mono-num text-base font-bold text-[#0B3B8C]">{completedReceipt.mrn}</p>
+      <div className="bg-white border border-slate-200 p-6 sm:p-10 max-w-2xl mx-auto my-6 text-center">
+        <CheckCircle2 className="w-14 h-14 text-emerald-600 mx-auto mb-3" />
+        <h2 className="text-2xl sm:text-3xl font-bold text-[#0B3B8C]">
+          {isPublicMode ? 'Check-In Complete' : 'Patient Registered in Queue'}
+        </h2>
+        <p className="text-lg sm:text-xl text-slate-800 font-semibold mt-2">
+          {completedReceipt.patientName}
+        </p>
+
+        {isPublicMode ? (
+          <div className="mt-6 max-w-md mx-auto border-2 border-[#0B3B8C] bg-blue-50/50 px-6 py-6">
+            <p className="text-sm font-bold uppercase tracking-wide text-slate-600">
+              Patient Number
+            </p>
+            <p className="font-mono-num text-4xl sm:text-5xl font-extrabold text-[#0B3B8C] tracking-wider mt-1.5">
+              {completedReceipt.mrn}
+            </p>
           </div>
-          <div>
-            <p className="text-xs font-semibold text-slate-500">Queue / Visit Code</p>
-            <p className="font-mono-num text-base font-bold text-slate-900">{completedReceipt.visitCode}</p>
+        ) : (
+          <div className="mt-5 inline-grid grid-cols-1 sm:grid-cols-2 gap-5 border-2 border-[#0B3B8C]/30 bg-slate-50 px-7 py-5 text-left">
+            <div>
+              <p className="text-xs font-bold uppercase tracking-wide text-slate-500">Patient Number</p>
+              <p className="font-mono-num text-2xl sm:text-3xl font-extrabold text-[#0B3B8C] mt-0.5">
+                {completedReceipt.mrn}
+              </p>
+            </div>
+            <div>
+              <p className="text-xs font-bold uppercase tracking-wide text-slate-500">Queue / Visit Code</p>
+              <p className="font-mono-num text-xl sm:text-2xl font-bold text-slate-900 mt-0.5">
+                {completedReceipt.visitCode}
+              </p>
+            </div>
           </div>
-        </div>
+        )}
+
+        <p className="mt-5 text-base sm:text-lg font-medium text-slate-700 max-w-md mx-auto">
+          Please take a seat and wait for your number to be called.
+        </p>
+
         <div className="mt-8 flex flex-wrap justify-center gap-4">
           <button
             type="button"
             onClick={() => {
               setCompletedReceipt(null);
+              setIsFollowUpMode(false);
               setCurrentStep(1);
               setMaxVisitedStep(1);
               setShowForm(true);
             }}
             className="min-h-[44px] px-6 py-3 text-base font-semibold bg-[#0B3B8C] text-white hover:bg-[#082d6b] cursor-pointer"
           >
-            Register Next Patient
+            {isPublicMode ? 'New Registration' : 'Register Next Patient'}
           </button>
           <button
             type="button"
@@ -409,6 +607,151 @@ export const FrontDeskKioskView: React.FC<FrontDeskKioskViewProps> = ({
       </div>
     );
   }
+
+  const followUpSearchModal = isFollowUpModalOpen ? (
+    <div
+      className="fixed inset-0 z-50 bg-slate-900/50 flex items-start sm:items-center justify-center p-4 pt-10 sm:pt-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="followup-search-title"
+    >
+      <div className="bg-white border border-slate-300 shadow-2xl w-full max-w-2xl overflow-hidden">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 bg-slate-50">
+          <h2 id="followup-search-title" className="text-lg font-bold text-[#0B3B8C]">
+            Returning Patient Search
+          </h2>
+          <button
+            type="button"
+            aria-label="Close Follow-up Search"
+            onClick={() => setIsFollowUpModalOpen(false)}
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-600 hover:bg-slate-200 cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="p-5 space-y-2.5">
+          {/* Search Bar + Google-style Instant Suggestions List */}
+          <div>
+            <label htmlFor="followup-search-input" className="sr-only">
+              Search returning patient by name or patient number
+            </label>
+            <div className="flex items-center gap-3 px-3.5 min-h-[48px] border-2 border-slate-300 bg-white focus-within:border-[#0B3B8C] transition-colors">
+              <Search className="w-5 h-5 text-slate-400 shrink-0" />
+              <input
+                id="followup-search-input"
+                type="text"
+                inputMode="search"
+                autoFocus
+                value={followUpSearchQuery}
+                onChange={(e) => setFollowUpSearchQuery(e.target.value)}
+                placeholder="Search name or Patient No. (PN-...)..."
+                className="w-full py-2.5 text-base text-slate-900 bg-transparent focus:outline-none"
+              />
+              {followUpSearchQuery && (
+                <button
+                  type="button"
+                  aria-label="Clear search query"
+                  onClick={() => setFollowUpSearchQuery('')}
+                  className="min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+
+            {((isPublicMode && isSearchingPublic) ||
+              followUpSearchResults.length > 0 ||
+              (isPublicMode ? followUpSearchQuery.trim().length >= 2 : followUpSearchQuery.trim().length > 0)) && (
+              <div className="mt-2 border border-slate-200 bg-white overflow-hidden">
+                {isPublicMode && isSearchingPublic ? (
+                  <div className="px-4 py-5 text-center text-sm text-slate-600">
+                    Searching...
+                  </div>
+                ) : followUpSearchResults.length === 0 ? (
+                  <div className="px-4 py-5 text-center text-sm text-slate-600">
+                    No matching patient found.
+                  </div>
+                ) : (
+                  <ul role="listbox" aria-label="Matching returning patients" className="divide-y divide-slate-100 max-h-72 overflow-y-auto">
+                    {followUpSearchResults.map((p) => {
+                      const isPicked = String(p.id) === pendingFollowUpPatientId;
+                      return (
+                        <li key={p.id}>
+                          <button
+                            type="button"
+                            role="option"
+                            aria-selected={isPicked}
+                            onClick={() => setPendingFollowUpPatientId(String(p.id))}
+                            className={`w-full min-h-[56px] px-4 py-3 text-left flex items-center justify-between gap-3 transition-colors cursor-pointer ${
+                              isPicked
+                                ? 'bg-blue-50 border-l-4 border-l-[#0B3B8C]'
+                                : 'bg-white hover:bg-slate-50'
+                            }`}
+                          >
+                            <div className="flex items-start gap-3 min-w-0">
+                              <span
+                                className={`mt-0.5 w-7 h-7 flex items-center justify-center shrink-0 ${
+                                  isPicked ? 'bg-[#0B3B8C] text-white' : 'bg-slate-100 text-slate-500'
+                                }`}
+                              >
+                                {isPicked ? <Check className="w-4 h-4" /> : <Search className="w-3.5 h-3.5" />}
+                              </span>
+                              <div className="min-w-0">
+                                <p className={`text-sm sm:text-base truncate ${isPicked ? 'font-bold text-[#0B3B8C]' : 'font-semibold text-slate-900'}`}>
+                                  {p.lastName}, {p.firstName}
+                                </p>
+                                <p className="text-xs text-slate-600 truncate">
+                                  {p.subtitle}
+                                </p>
+                              </div>
+                            </div>
+
+                            <span className="font-mono-num text-xs font-bold px-2.5 py-1 border border-slate-200 bg-slate-50 text-[#0B3B8C] shrink-0">
+                              {p.mrn}
+                            </span>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="px-5 py-4 border-t border-slate-200 bg-slate-50 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="text-xs sm:text-sm text-slate-700 min-w-0">
+            {pendingFollowUpPatient && (
+              <span className="font-semibold text-[#0B3B8C] block truncate">
+                {pendingFollowUpPatient.lastName}, {pendingFollowUpPatient.firstName} ({pendingFollowUpPatient.mrn})
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center justify-end gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setIsFollowUpModalOpen(false)}
+              className="min-h-[44px] px-4 py-2 text-sm font-semibold border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={!pendingFollowUpPatient}
+              onClick={handleConfirmFollowUp}
+              className="min-h-[44px] inline-flex items-center gap-2 px-5 py-2.5 text-sm sm:text-base font-bold bg-[#0B3B8C] hover:bg-[#082d6b] text-white border border-[#0B3B8C] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+            >
+              <UserCheck className="w-4 h-4" />
+              <span>Follow-up Check-Up</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  ) : null;
 
   /* =====================================================================
    * LANDING PAGE (iPad Portrait First · No QR Code · Register CTA Row 1)
@@ -428,30 +771,44 @@ export const FrontDeskKioskView: React.FC<FrontDeskKioskViewProps> = ({
           </div>
         )}
 
-        {/* FIRST ROW: Register Patient Check-In CTA (No QR Code) */}
+        {/* FIRST ROW: Register & Follow-up Check-Up CTAs */}
         <section className="border-2 border-[#0B3B8C] bg-blue-50/40 p-5 sm:p-6 flex flex-col sm:flex-row items-center justify-between gap-5">
           <div className="flex flex-col sm:flex-row items-center gap-4 text-center sm:text-left">
             <DocAlLogo compact />
             <div>
-              <h2 className="text-xl sm:text-2xl font-bold text-[#0B3B8C]">Patient Check-In</h2>
+              <h2 className="text-xl sm:text-2xl font-bold text-[#0B3B8C]">Self Check-in</h2>
               <p className="text-sm sm:text-base text-slate-600 mt-0.5">
-                Tap Register Patient to begin walk-in or HMO check-in.
+                Tap Register for new check-ins or Follow-up Check-Up for returning patients.
               </p>
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => {
-              setCurrentStep(1);
-              setMaxVisitedStep(1);
-              setShowForm(true);
-            }}
-            className="w-full sm:w-auto min-h-[52px] py-3.5 px-7 text-lg font-bold bg-[#0B3B8C] hover:bg-[#082d6b] text-white border border-[#0B3B8C] flex items-center justify-center gap-3 transition-colors cursor-pointer shrink-0"
-          >
-            <UserPlus className="w-6 h-6" />
-            <span>Register Patient</span>
-          </button>
+          <div className="w-full sm:w-auto flex flex-col gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setIsFollowUpMode(false);
+                setSelectedExistingId('');
+                setSelectedFollowUpCandidate(null);
+                setCurrentStep(1);
+                setMaxVisitedStep(1);
+                setShowForm(true);
+              }}
+              className="w-full sm:w-auto min-h-[52px] py-3.5 px-7 text-lg font-bold bg-[#0B3B8C] hover:bg-[#082d6b] text-white border border-[#0B3B8C] flex items-center justify-center gap-3 transition-colors cursor-pointer"
+            >
+              <UserPlus className="w-6 h-6" />
+              <span>Register</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={openFollowUpModal}
+              className="w-full sm:w-auto min-h-[48px] py-3 px-6 text-base font-bold bg-white hover:bg-[#0B3B8C] text-[#0B3B8C] hover:text-white border-2 border-[#0B3B8C] flex items-center justify-center gap-2.5 transition-colors cursor-pointer"
+            >
+              <Search className="w-5 h-5 shrink-0" />
+              <span>Follow-up Check-Up</span>
+            </button>
+          </div>
         </section>
 
         {/* SECOND ROW: Doctor Name & Details (Left) <-> Doctor Portrait (Right) */}
@@ -520,13 +877,31 @@ export const FrontDeskKioskView: React.FC<FrontDeskKioskViewProps> = ({
             ))}
           </div>
         </section>
+
+        {followUpSearchModal}
       </div>
     );
   }
 
   /* =====================================================================
-   * INTERACTIVE 5-STEP PATIENT REGISTRATION PROCESS FLOW
+   * INTERACTIVE PATIENT REGISTRATION PROCESS FLOW
    * ===================================================================== */
+  const displayedSteps = isFollowUpMode
+    ? REGISTRATION_STEPS.filter((s) => s.step >= 4).map((s, idx) => ({
+        ...s,
+        title: s.step === 4 ? 'Vitals & Chief Complaint' : s.title,
+        displayIndex: idx + 1,
+      }))
+    : REGISTRATION_STEPS.map((s) => ({
+        ...s,
+        displayIndex: s.step,
+      }));
+
+  const activeStepEntry =
+    displayedSteps.find((s) => s.step === currentStep) ?? displayedSteps[0];
+  const totalDisplayedSteps = displayedSteps.length;
+  const activeDisplayIndex = activeStepEntry.displayIndex;
+
   return (
     <div className="bg-white border border-slate-200 p-5 sm:p-8 max-w-4xl mx-auto">
       <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-slate-200 mb-5">
@@ -539,69 +914,168 @@ export const FrontDeskKioskView: React.FC<FrontDeskKioskViewProps> = ({
             <ArrowLeft className="w-5 h-5" />
             <span>Back</span>
           </button>
-          <h1 className="text-2xl font-bold text-[#0B3B8C]">Patient Registration</h1>
+          <h1 className="text-2xl font-bold text-[#0B3B8C]">
+            {isFollowUpMode ? 'Follow-up Check-Up' : 'Patient Registration'}
+          </h1>
         </div>
 
-        {existingPatients.length > 0 && (
-          <div className="w-full sm:w-72">
-            <label htmlFor="returning-patient" className="block text-xs font-semibold text-slate-600 mb-1">
-              Returning Patient (Optional)
-            </label>
-            <select
-              id="returning-patient"
-              value={selectedExistingId}
-              onChange={(e) => handleSelectReturningPatient(e.target.value)}
-              className="w-full px-3 py-2 text-sm border border-slate-300 bg-white text-slate-900"
+        {(isPublicMode || existingPatients.length > 0) && (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={openFollowUpModal}
+              className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2.5 text-sm sm:text-base font-bold border-2 border-[#0B3B8C] bg-blue-50/70 text-[#0B3B8C] hover:bg-[#0B3B8C] hover:text-white transition-colors cursor-pointer"
             >
-              <option value="">New Patient</option>
-              {existingPatients.map((p) => (
-                <option key={p.id} value={String(p.id)}>
-                  {p.lastName}, {p.firstName} ({p.mrn})
-                </option>
-              ))}
-            </select>
+              <Search className="w-4 h-4 shrink-0" />
+              <span>{isFollowUpMode ? 'Change Patient' : 'Follow-up Check-Up'}</span>
+            </button>
+            {isFollowUpMode && (
+              <button
+                type="button"
+                onClick={handleClearFollowUp}
+                className="min-h-[44px] px-3.5 py-2 text-sm font-semibold border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                New Patient
+              </button>
+            )}
           </div>
         )}
       </div>
 
-      {/* Interactive Process Flow Stepper */}
-      <nav aria-label="Registration Steps" className="mb-6 border border-slate-200 bg-slate-50 p-3 sm:p-4">
-        <ol className="grid grid-cols-5 gap-1.5 sm:gap-2">
-          {REGISTRATION_STEPS.map((item) => {
+      {isFollowUpMode && activeFollowUpPatient && (
+        <div className="mb-5 border border-[#0077C8]/40 bg-blue-50/60 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="min-w-0">
+            <p className="text-xs font-bold uppercase tracking-wide text-[#0077C8]">
+              Follow-up Patient Selected
+            </p>
+            <p className="text-lg font-bold text-[#0B3B8C] truncate">
+              {activeFollowUpPatient.lastName}, {activeFollowUpPatient.firstName}
+            </p>
+            <p className="text-xs sm:text-sm text-slate-700 font-mono-num">
+              {activeFollowUpPatient.mrn} · {activeFollowUpPatient.subtitle}
+            </p>
+          </div>
+          <div className="sm:w-64 shrink-0">
+            <label htmlFor="followup-clinic-location" className="block text-xs font-semibold text-slate-700 mb-1">
+              Clinic Branch for Follow-up
+            </label>
+            <select
+              id="followup-clinic-location"
+              value={clinicLocation}
+              onChange={(e) => setClinicLocation(e.target.value)}
+              className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 bg-white text-slate-900"
+            >
+              {activeClinics.map((c) => (
+                <option key={c.id} value={c.name}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+      )}
+
+      {/* Interactive Visual Step Indicator */}
+      <nav aria-label="Registration Steps" className="mb-6 border border-slate-200 bg-slate-50 p-3.5 sm:p-5 space-y-4">
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2 text-xs sm:text-sm">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="font-mono-num font-bold text-[#0B3B8C] shrink-0">
+                Step {activeDisplayIndex} of {totalDisplayedSteps}
+              </span>
+              <span className="text-slate-400 shrink-0" aria-hidden="true">·</span>
+              <span className="font-bold text-slate-900 truncate">
+                {activeStepEntry.title}
+              </span>
+            </div>
+            <span className="font-mono-num text-xs font-semibold text-slate-600 tabular-nums shrink-0">
+              {Math.round((activeDisplayIndex / totalDisplayedSteps) * 100)}%
+            </span>
+          </div>
+
+          <div
+            role="progressbar"
+            aria-valuenow={activeDisplayIndex}
+            aria-valuemin={1}
+            aria-valuemax={totalDisplayedSteps}
+            aria-label={`Registration progress: Step ${activeDisplayIndex} of ${totalDisplayedSteps}`}
+            className="w-full h-2 bg-slate-200 overflow-hidden"
+          >
+            <div
+              className="h-full bg-[#0B3B8C] transition-all duration-200"
+              style={{ width: `${(activeDisplayIndex / totalDisplayedSteps) * 100}%` }}
+            />
+          </div>
+        </div>
+
+        <ol className={`grid gap-1.5 sm:gap-2.5 ${isFollowUpMode ? 'grid-cols-2' : 'grid-cols-5'}`}>
+          {displayedSteps.map((item, idx) => {
             const isActive = currentStep === item.step;
             const isCompleted = currentStep > item.step;
             const isReachable = item.step <= maxVisitedStep || item.step === currentStep + 1;
+            const hasNext = idx < displayedSteps.length - 1;
+            const nextDone = currentStep > item.step;
+
             return (
-              <li key={item.step} className="flex flex-col items-stretch text-center">
+              <li key={item.step} className="relative flex flex-col items-stretch text-center">
+                {hasNext && (
+                  <span
+                    aria-hidden="true"
+                    className={`hidden sm:block absolute top-[27px] left-[calc(50%+18px)] right-[calc(-50%+10px)] h-0.5 pointer-events-none z-0 ${
+                      nextDone ? 'bg-emerald-500' : 'bg-slate-300'
+                    }`}
+                  />
+                )}
                 <button
                   type="button"
                   disabled={!isReachable}
+                  aria-current={isActive ? 'step' : undefined}
+                  aria-label={`Step ${item.displayIndex}: ${item.title}${isActive ? ' (Current step)' : isCompleted ? ' (Completed)' : ''}`}
                   onClick={() => handleStepCircleClick(item.step)}
-                  className={`w-full h-full min-h-[48px] px-1.5 py-2 flex flex-col items-center justify-center border transition-colors ${
+                  className={`relative z-10 w-full h-full min-h-[56px] sm:min-h-[82px] px-1.5 pt-3 pb-2 sm:pt-3.5 sm:pb-2.5 flex flex-col items-center justify-start gap-1.5 border transition-colors ${
                     isActive
-                      ? 'bg-[#0B3B8C] text-white border-[#0B3B8C] cursor-pointer'
+                      ? 'bg-[#0B3B8C] text-white border-2 border-[#0B3B8C] ring-2 ring-[#0077C8]/30 ring-offset-1 cursor-pointer'
                       : isCompleted
-                        ? 'bg-emerald-50 text-emerald-800 border-emerald-400 hover:bg-emerald-100 cursor-pointer'
+                        ? 'bg-emerald-50 text-emerald-900 border-emerald-400 hover:bg-emerald-100 cursor-pointer'
                         : isReachable
-                          ? 'bg-white text-slate-700 border-slate-300 hover:border-[#0B3B8C] cursor-pointer'
+                          ? 'bg-white text-[#0B3B8C] border-[#0077C8]/60 hover:border-[#0B3B8C] hover:bg-blue-50/40 cursor-pointer'
                           : 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
                   }`}
                 >
-                  <span className="font-mono-num text-xs font-bold flex items-center gap-1">
-                    {isCompleted ? <Check className="w-3.5 h-3.5" /> : null}
-                    <span>Step {item.step}</span>
+                  <span
+                    className={`w-7 h-7 rounded-full font-mono-num text-xs font-bold flex items-center justify-center shrink-0 ${
+                      isActive
+                        ? 'bg-white text-[#0B3B8C] ring-2 ring-white/40'
+                        : isCompleted
+                          ? 'bg-emerald-600 text-white'
+                          : isReachable
+                            ? 'bg-blue-100 text-[#0B3B8C]'
+                            : 'bg-slate-200 text-slate-500'
+                    }`}
+                  >
+                    {isCompleted ? <Check className="w-4 h-4 stroke-[2.5]" /> : item.displayIndex}
                   </span>
-                  <span className="text-[11px] font-semibold leading-tight mt-0.5 hidden sm:block">
+                  <span
+                    className={`text-[11px] leading-tight ${
+                      isFollowUpMode ? 'block' : 'hidden sm:block'
+                    } ${isActive ? 'font-bold text-white' : 'font-semibold'}`}
+                  >
                     {item.title}
                   </span>
+                  {!isFollowUpMode && (
+                    <span
+                      className={`text-[10px] font-bold uppercase tracking-wide sm:hidden ${
+                        isActive ? 'text-blue-100' : 'text-slate-500'
+                      }`}
+                    >
+                      {isActive ? 'Active' : isCompleted ? 'Done' : `S${item.displayIndex}`}
+                    </span>
+                  )}
                 </button>
               </li>
             );
           })}
         </ol>
-        <p className="text-xs font-bold text-[#0B3B8C] mt-2 text-center sm:hidden">
-          Step {currentStep} of {REGISTRATION_STEPS.length}: {REGISTRATION_STEPS[currentStep - 1].title}
-        </p>
       </nav>
 
       {errorMsg && (
@@ -880,11 +1354,11 @@ export const FrontDeskKioskView: React.FC<FrontDeskKioskViewProps> = ({
           </section>
         )}
 
-        {/* Step 4: Vital Signs & Screening History */}
+        {/* Step 4: Vital Signs & Screening History (or Vital Signs & Chief Complaint for Follow-up) */}
         {currentStep === 4 && (
           <section className="space-y-4">
             <h2 className="text-lg font-bold text-[#0B3B8C] border-b border-slate-200 pb-2">
-              4. Vital Signs &amp; Screening History
+              {isFollowUpMode ? '1. Vital Signs & Chief Complaint' : '4. Vital Signs & Screening History'}
             </h2>
 
             <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
@@ -927,23 +1401,25 @@ export const FrontDeskKioskView: React.FC<FrontDeskKioskViewProps> = ({
                   className="w-full min-h-[44px] px-3.5 py-3 text-base border border-slate-300 bg-white text-slate-900 font-mono-num"
                 />
               </div>
-              <div>
-                <label htmlFor="blood-type" className="block text-sm font-semibold text-slate-700 mb-1">
-                  Blood Type
-                </label>
-                <select
-                  id="blood-type"
-                  value={bloodType}
-                  onChange={(e) => setBloodType(e.target.value)}
-                  className="w-full min-h-[44px] px-3.5 py-3 text-base border border-slate-300 bg-white text-slate-900"
-                >
-                  {BLOOD_TYPES.map((bt) => (
-                    <option key={bt} value={bt}>
-                      {bt}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              {!isFollowUpMode && (
+                <div>
+                  <label htmlFor="blood-type" className="block text-sm font-semibold text-slate-700 mb-1">
+                    Blood Type
+                  </label>
+                  <select
+                    id="blood-type"
+                    value={bloodType}
+                    onChange={(e) => setBloodType(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 py-3 text-base border border-slate-300 bg-white text-slate-900"
+                  >
+                    {BLOOD_TYPES.map((bt) => (
+                      <option key={bt} value={bt}>
+                        {bt}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
               <div>
                 <label htmlFor="bp-sys" className="block text-sm font-semibold text-slate-700 mb-1">
                   BP Systolic
@@ -998,113 +1474,115 @@ export const FrontDeskKioskView: React.FC<FrontDeskKioskViewProps> = ({
               </div>
             </div>
 
-            <div className="pt-2">
-              <p className="text-sm font-semibold text-slate-700 mb-2">
-                Screening Checklist (Tap to check &amp; enter details)
-              </p>
-              <div className="grid grid-cols-1 divide-y divide-slate-200 border border-slate-300 bg-white">
-                <label className="min-h-[48px] flex items-center gap-3 px-4 py-3 bg-slate-50/70 hover:bg-blue-50/40 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={isSmoker}
-                    onChange={(e) => setIsSmoker(e.target.checked)}
-                    className="w-5 h-5 accent-[#0B3B8C]"
-                  />
-                  <span className="text-base font-semibold text-slate-900">Smoker</span>
-                </label>
-
-                <label className="min-h-[48px] flex items-center gap-3 px-4 py-3 bg-slate-50/70 hover:bg-blue-50/40 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={isDrinker}
-                    onChange={(e) => setIsDrinker(e.target.checked)}
-                    className="w-5 h-5 accent-[#0B3B8C]"
-                  />
-                  <span className="text-base font-semibold text-slate-900">Drinker</span>
-                </label>
-
-                <div className="bg-slate-50/70">
-                  <label className="min-h-[48px] flex items-center gap-3 px-4 py-3 hover:bg-blue-50/40 cursor-pointer">
+            {!isFollowUpMode && (
+              <div className="pt-2">
+                <p className="text-sm font-semibold text-slate-700 mb-2">
+                  Screening Checklist (Tap to check &amp; enter details)
+                </p>
+                <div className="grid grid-cols-1 divide-y divide-slate-200 border border-slate-300 bg-white">
+                  <label className="min-h-[48px] flex items-center gap-3 px-4 py-3 bg-slate-50/70 hover:bg-blue-50/40 cursor-pointer">
                     <input
                       type="checkbox"
-                      checked={hasSurgicalHistory}
-                      onChange={(e) => setHasSurgicalHistory(e.target.checked)}
+                      checked={isSmoker}
+                      onChange={(e) => setIsSmoker(e.target.checked)}
                       className="w-5 h-5 accent-[#0B3B8C]"
                     />
-                    <span className="text-base font-semibold text-slate-900">Surgical History</span>
+                    <span className="text-base font-semibold text-slate-900">Smoker</span>
                   </label>
-                  {hasSurgicalHistory && (
-                    <div className="px-4 pb-3.5 pt-1 pl-12 bg-white border-t border-slate-200">
-                      <label htmlFor="surgical-notes" className="block text-xs font-semibold text-[#0B3B8C] mb-1">
-                        Surgical History Details
-                      </label>
-                      <input
-                        id="surgical-notes"
-                        type="text"
-                        value={surgicalHistoryNotes}
-                        onChange={(e) => setSurgicalHistoryNotes(e.target.value)}
-                        placeholder="Procedure / Year (e.g., Appendectomy 2018)"
-                        className="w-full px-3.5 py-2.5 text-base border border-slate-300 bg-white focus:outline-none focus:border-[#0B3B8C]"
-                      />
-                    </div>
-                  )}
-                </div>
 
-                <div className="bg-slate-50/70">
-                  <label className="min-h-[48px] flex items-center gap-3 px-4 py-3 hover:bg-blue-50/40 cursor-pointer">
+                  <label className="min-h-[48px] flex items-center gap-3 px-4 py-3 bg-slate-50/70 hover:bg-blue-50/40 cursor-pointer">
                     <input
                       type="checkbox"
-                      checked={hasObHistory}
-                      onChange={(e) => setHasObHistory(e.target.checked)}
+                      checked={isDrinker}
+                      onChange={(e) => setIsDrinker(e.target.checked)}
                       className="w-5 h-5 accent-[#0B3B8C]"
                     />
-                    <span className="text-base font-semibold text-slate-900">OB History</span>
+                    <span className="text-base font-semibold text-slate-900">Drinker</span>
                   </label>
-                  {hasObHistory && (
-                    <div className="px-4 pb-3.5 pt-1 pl-12 bg-white border-t border-slate-200">
-                      <label htmlFor="ob-notes" className="block text-xs font-semibold text-[#0B3B8C] mb-1">
-                        OB History Details
-                      </label>
-                      <input
-                        id="ob-notes"
-                        type="text"
-                        value={obHistoryNotes}
-                        onChange={(e) => setObHistoryNotes(e.target.value)}
-                        placeholder="e.g., G2P2, LMP, Cesarean"
-                        className="w-full px-3.5 py-2.5 text-base border border-slate-300 bg-white focus:outline-none focus:border-[#0B3B8C]"
-                      />
-                    </div>
-                  )}
-                </div>
 
-                <div className="bg-slate-50/70">
-                  <label className="min-h-[48px] flex items-center gap-3 px-4 py-3 hover:bg-blue-50/40 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={hasSexualHistory}
-                      onChange={(e) => setHasSexualHistory(e.target.checked)}
-                      className="w-5 h-5 accent-[#0B3B8C]"
-                    />
-                    <span className="text-base font-semibold text-slate-900">Sexual History</span>
-                  </label>
-                  {hasSexualHistory && (
-                    <div className="px-4 pb-3.5 pt-1 pl-12 bg-white border-t border-slate-200">
-                      <label htmlFor="sexual-notes" className="block text-xs font-semibold text-[#0B3B8C] mb-1">
-                        Sexual History Details
-                      </label>
+                  <div className="bg-slate-50/70">
+                    <label className="min-h-[48px] flex items-center gap-3 px-4 py-3 hover:bg-blue-50/40 cursor-pointer">
                       <input
-                        id="sexual-notes"
-                        type="text"
-                        value={sexualHistoryNotes}
-                        onChange={(e) => setSexualHistoryNotes(e.target.value)}
-                        placeholder="Relevant clinical notes"
-                        className="w-full px-3.5 py-2.5 text-base border border-slate-300 bg-white focus:outline-none focus:border-[#0B3B8C]"
+                        type="checkbox"
+                        checked={hasSurgicalHistory}
+                        onChange={(e) => setHasSurgicalHistory(e.target.checked)}
+                        className="w-5 h-5 accent-[#0B3B8C]"
                       />
-                    </div>
-                  )}
+                      <span className="text-base font-semibold text-slate-900">Surgical History</span>
+                    </label>
+                    {hasSurgicalHistory && (
+                      <div className="px-4 pb-3.5 pt-1 pl-12 bg-white border-t border-slate-200">
+                        <label htmlFor="surgical-notes" className="block text-xs font-semibold text-[#0B3B8C] mb-1">
+                          Surgical History Details
+                        </label>
+                        <input
+                          id="surgical-notes"
+                          type="text"
+                          value={surgicalHistoryNotes}
+                          onChange={(e) => setSurgicalHistoryNotes(e.target.value)}
+                          placeholder="Procedure / Year (e.g., Appendectomy 2018)"
+                          className="w-full px-3.5 py-2.5 text-base border border-slate-300 bg-white focus:outline-none focus:border-[#0B3B8C]"
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="bg-slate-50/70">
+                    <label className="min-h-[48px] flex items-center gap-3 px-4 py-3 hover:bg-blue-50/40 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={hasObHistory}
+                        onChange={(e) => setHasObHistory(e.target.checked)}
+                        className="w-5 h-5 accent-[#0B3B8C]"
+                      />
+                      <span className="text-base font-semibold text-slate-900">OB History</span>
+                    </label>
+                    {hasObHistory && (
+                      <div className="px-4 pb-3.5 pt-1 pl-12 bg-white border-t border-slate-200">
+                        <label htmlFor="ob-notes" className="block text-xs font-semibold text-[#0B3B8C] mb-1">
+                          OB History Details
+                        </label>
+                        <input
+                          id="ob-notes"
+                          type="text"
+                          value={obHistoryNotes}
+                          onChange={(e) => setObHistoryNotes(e.target.value)}
+                          placeholder="e.g., G2P2, LMP, Cesarean"
+                          className="w-full px-3.5 py-2.5 text-base border border-slate-300 bg-white focus:outline-none focus:border-[#0B3B8C]"
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="bg-slate-50/70">
+                    <label className="min-h-[48px] flex items-center gap-3 px-4 py-3 hover:bg-blue-50/40 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={hasSexualHistory}
+                        onChange={(e) => setHasSexualHistory(e.target.checked)}
+                        className="w-5 h-5 accent-[#0B3B8C]"
+                      />
+                      <span className="text-base font-semibold text-slate-900">Sexual History</span>
+                    </label>
+                    {hasSexualHistory && (
+                      <div className="px-4 pb-3.5 pt-1 pl-12 bg-white border-t border-slate-200">
+                        <label htmlFor="sexual-notes" className="block text-xs font-semibold text-[#0B3B8C] mb-1">
+                          Sexual History Details
+                        </label>
+                        <input
+                          id="sexual-notes"
+                          type="text"
+                          value={sexualHistoryNotes}
+                          onChange={(e) => setSexualHistoryNotes(e.target.value)}
+                          placeholder="Relevant clinical notes"
+                          className="w-full px-3.5 py-2.5 text-base border border-slate-300 bg-white focus:outline-none focus:border-[#0B3B8C]"
+                        />
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
-            </div>
+            )}
 
             <div>
               <label htmlFor="chief-complaint" className="block text-sm font-semibold text-slate-700 mb-1">
@@ -1115,7 +1593,11 @@ export const FrontDeskKioskView: React.FC<FrontDeskKioskViewProps> = ({
                 type="text"
                 value={chiefComplaints}
                 onChange={(e) => setChiefComplaints(e.target.value)}
-                placeholder="e.g., Fever and cough for 3 days, Follow-up labs, APE..."
+                placeholder={
+                  isFollowUpMode
+                    ? 'e.g., Follow-up check-up, Review of lab results, BP monitoring...'
+                    : 'e.g., Fever and cough for 3 days, Follow-up labs, APE...'
+                }
                 className="w-full min-h-[44px] px-3.5 py-3 text-base border border-slate-300 bg-white text-slate-900"
               />
             </div>
@@ -1126,7 +1608,7 @@ export const FrontDeskKioskView: React.FC<FrontDeskKioskViewProps> = ({
         {currentStep === 5 && (
           <section className="space-y-4">
             <h2 className="text-lg font-bold text-[#0B3B8C] border-b border-slate-200 pb-2">
-              5. Lab Requirements (Scan / Attach Document)
+              {isFollowUpMode ? '2.' : '5.'} Lab Requirements (Scan / Attach Document)
             </h2>
 
             <div className="border border-slate-300 bg-slate-50 p-4 flex flex-col sm:flex-row sm:items-end gap-4">
@@ -1200,7 +1682,16 @@ export const FrontDeskKioskView: React.FC<FrontDeskKioskViewProps> = ({
         {/* Interactive Stepper Footer Navigation */}
         <div className="pt-4 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
           <div>
-            {currentStep > 1 ? (
+            {isFollowUpMode && currentStep === 4 ? (
+              <button
+                type="button"
+                onClick={openFollowUpModal}
+                className="min-h-[48px] inline-flex items-center gap-2 px-5 py-3 text-base font-semibold border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 cursor-pointer"
+              >
+                <Search className="w-4 h-4" />
+                <span>Change Patient</span>
+              </button>
+            ) : currentStep > 1 ? (
               <button
                 type="button"
                 onClick={handlePrevStep}
@@ -1244,6 +1735,9 @@ export const FrontDeskKioskView: React.FC<FrontDeskKioskViewProps> = ({
           </div>
         </div>
       </form>
+
+      {followUpSearchModal}
     </div>
   );
 };
+

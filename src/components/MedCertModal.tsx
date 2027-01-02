@@ -34,7 +34,7 @@ export const MedCertModal: React.FC<MedCertModalProps> = ({
   onIssued,
 }) => {
   const doctorName = clinicProfile?.doctorName || DOCTOR_PROFILE.name;
-  const doctorCredentials = clinicProfile?.doctorCredentials || DOCTOR_PROFILE.credentials;
+  const doctorCredentials = clinicProfile?.doctorCredentials ?? DOCTOR_PROFILE.credentials;
   const doctorSpecialty = clinicProfile?.doctorSpecialty || DOCTOR_PROFILE.specialty;
   const doctorLicense = clinicProfile?.doctorLicenseNumber || DOCTOR_PROFILE.licenseNumber;
   const clinicBranch = useMemo(

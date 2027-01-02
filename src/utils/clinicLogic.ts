@@ -765,6 +765,208 @@ export function matchPrescriptionItemsToInventory(
   });
 }
 
+export interface SearchableFollowUpPatient {
+  id: number;
+  mrn: string;
+  firstName: string;
+  lastName: string;
+  contactNumber?: string | null;
+  address?: string | null;
+}
 
+/**
+ * Filters and ranks existing patients for the Google-style Follow-Up Check-Up search bar.
+ * Matches multi-word queries across MRN (PN-...), full name, contact number, and address.
+ */
+export function filterExistingPatientsForFollowUp<T extends SearchableFollowUpPatient>(
+  patients: readonly T[],
+  query: string,
+  limit: number = 12,
+): T[] {
+  const maxItems = Math.max(1, limit);
+  const trimmed = query.trim().toLowerCase();
+  if (!trimmed) {
+    return patients.slice(0, maxItems);
+  }
 
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
 
+  const scored: Array<{ patient: T; score: number }> = [];
+  for (const patient of patients) {
+    const first = patient.firstName.trim().toLowerCase();
+    const last = patient.lastName.trim().toLowerCase();
+    const fullNameForward = `${first} ${last}`;
+    const fullNameReverse = `${last}, ${first}`;
+    const mrn = patient.mrn.trim().toLowerCase();
+    const phone = (patient.contactNumber ?? '').trim().toLowerCase();
+    const addr = (patient.address ?? '').trim().toLowerCase();
+    const haystack = `${mrn} ${fullNameForward} ${fullNameReverse} ${phone} ${addr}`;
+
+    const matchesAll = tokens.every((tok) => haystack.includes(tok));
+    if (!matchesAll) continue;
+
+    let score = 0;
+    if (mrn === trimmed) score += 120;
+    else if (mrn.startsWith(trimmed)) score += 90;
+    if (last.startsWith(trimmed) || first.startsWith(trimmed)) score += 80;
+    if (fullNameForward.startsWith(trimmed) || fullNameReverse.startsWith(trimmed)) score += 70;
+    if (phone.includes(trimmed)) score += 50;
+
+    scored.push({ patient, score });
+  }
+
+  scored.sort(
+    (a, b) =>
+      b.score - a.score ||
+      a.patient.lastName.localeCompare(b.patient.lastName) ||
+      a.patient.firstName.localeCompare(b.patient.firstName),
+  );
+
+  return scored.slice(0, maxItems).map((item) => item.patient);
+}
+
+/**
+ * Masks all but the last 4 digits of a contact number for public kiosk check-in search results.
+ */
+export function maskContactNumber(contactNumber: string | null | undefined): string {
+  const clean = (contactNumber ?? '').trim();
+  if (!clean) return 'No mobile on file';
+  if (clean.length <= 4) return '••••';
+  return `••••${clean.slice(-4)}`;
+}
+
+export interface VisitBaselineHistoryInput {
+  isSmoker: boolean;
+  isDrinker: boolean;
+  hasSurgicalHistory: boolean;
+  surgicalHistoryNotes?: string | null;
+  hasObHistory: boolean;
+  obHistoryNotes?: string | null;
+  hasSexualHistory: boolean;
+  sexualHistoryNotes?: string | null;
+}
+
+/**
+ * Formats baseline Past Medical History and Personal/Social History strings for a visit folder
+ * using either new-patient screening inputs or a returning patient's preserved profile.
+ */
+export function buildVisitBaselineHistory(source: VisitBaselineHistoryInput): {
+  pastMedicalHistory: string;
+  personalSocialHistory: string;
+} {
+  const historyParts: string[] = [];
+  if (source.isSmoker) historyParts.push('Smoker');
+  if (source.isDrinker) historyParts.push('Alcohol drinker');
+  if (source.hasSurgicalHistory) {
+    historyParts.push(`Surgical: ${source.surgicalHistoryNotes?.trim() || 'Yes'}`);
+  }
+  if (source.hasObHistory) {
+    historyParts.push(`OB: ${source.obHistoryNotes?.trim() || 'Yes'}`);
+  }
+  if (source.hasSexualHistory) {
+    historyParts.push(`Sexual: ${source.sexualHistoryNotes?.trim() || 'Yes'}`);
+  }
+
+  return {
+    pastMedicalHistory: source.hasSurgicalHistory
+      ? `Surgical history: ${source.surgicalHistoryNotes?.trim() || 'Yes'}`
+      : 'None reported',
+    personalSocialHistory: historyParts.length > 0 ? historyParts.join(' · ') : 'Non-smoker, non-drinker',
+  };
+}
+
+export interface SearchablePrescriptionMedicine {
+  id: number;
+  name: string;
+  genericName?: string | null;
+  form?: string | null;
+  unit?: string | null;
+  defaultFrequency?: string | null;
+}
+
+/**
+ * Filters and ranks clinic catalog medicines for automatic keyword preview while typing
+ * in Prescription Medicine Name & Strength.
+ */
+export function filterMedicinesForPrescription<T extends SearchablePrescriptionMedicine>(
+  medicines: readonly T[],
+  query: string,
+  limit: number = 10,
+): T[] {
+  const maxItems = Math.max(1, limit);
+  const trimmed = query.trim().toLowerCase();
+  if (!trimmed) {
+    return medicines.slice(0, maxItems);
+  }
+
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  const scored: Array<{ medicine: T; score: number }> = [];
+
+  for (const med of medicines) {
+    const name = med.name.trim().toLowerCase();
+    const generic = (med.genericName ?? '').trim().toLowerCase();
+    const form = (med.form ?? '').trim().toLowerCase();
+    const unit = (med.unit ?? '').trim().toLowerCase();
+    const freq = (med.defaultFrequency ?? '').trim().toLowerCase();
+    const haystack = `${name} ${generic} ${form} ${unit} ${freq}`;
+
+    if (!tokens.every((tok) => haystack.includes(tok))) continue;
+
+    let score = 0;
+    if (name === trimmed) score += 140;
+    else if (name.startsWith(trimmed)) score += 100;
+    if (generic.startsWith(trimmed)) score += 80;
+    if (name.includes(trimmed)) score += 40;
+    if (generic.includes(trimmed)) score += 30;
+
+    scored.push({ medicine: med, score });
+  }
+
+  scored.sort((a, b) => b.score - a.score || a.medicine.name.localeCompare(b.medicine.name));
+  return scored.slice(0, maxItems).map((entry) => entry.medicine);
+}
+
+/**
+ * Applies a selected catalog medicine onto a prescription line item, auto-filling
+ * its configured default frequency, quantity unit (bottle, pad, tablet, etc.), and default qty of 1.
+ */
+export function applyMedicineSelectionToRxRow(
+  currentRow: PrescriptionLineItem,
+  medicine: SearchablePrescriptionMedicine,
+): PrescriptionLineItem {
+  const defaultFreq = (medicine.defaultFrequency ?? '').trim();
+  const unit = (medicine.unit ?? '').trim();
+  const currentQty = (currentRow.quantity ?? '').trim();
+  const switchedMedicine =
+    Boolean(currentRow.medicineId) && currentRow.medicineId !== medicine.id;
+
+  return {
+    ...currentRow,
+    medicineId: medicine.id,
+    medicineName: medicine.name,
+    frequency: defaultFreq
+      ? defaultFreq
+      : switchedMedicine
+        ? ''
+        : currentRow.frequency || '',
+    quantity: currentQty || '1',
+    quantityUnit: unit || (switchedMedicine ? '' : currentRow.quantityUnit || ''),
+  };
+}
+
+/**
+ * Formats prescription quantity and unit cleanly for print preview without duplicating
+ * units already typed inside legacy quantity values (e.g., "1 bottle").
+ */
+export function formatPrescriptionQtyDisplay(
+  quantity: string | null | undefined,
+  quantityUnit?: string | null,
+): string {
+  const cleanQty = (quantity ?? '').trim();
+  if (!cleanQty) return '';
+  const cleanUnit = (quantityUnit ?? '').trim();
+  if (!cleanUnit || /[a-z]/i.test(cleanQty)) {
+    return `#${cleanQty}`;
+  }
+  return `#${cleanQty} ${cleanUnit}`;
+}

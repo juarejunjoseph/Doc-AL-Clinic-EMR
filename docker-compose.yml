@@ -57,6 +57,26 @@ services:
     ports:
       - "${CLINIC_PORT:-3000}:3000"
 
+  # Optional remote VPN access (activate with: docker compose --profile vpn up -d)
+  tailscale:
+    image: tailscale/tailscale:latest
+    profiles: ["vpn"]
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    network_mode: "service:app"
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY:-}
+      TS_HOSTNAME: ${CLINIC_HOSTNAME:-draldin-clinic}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: ${TS_USERSPACE:-true}
+      TS_ACCEPT_DNS: "false"
+      TS_EXTRA_ARGS: ${TS_EXTRA_ARGS:-}
+    volumes:
+      - docal_tailscale:/var/lib/tailscale
+
 volumes:
   docal_pgdata:
   docal_uploads:
+  docal_tailscale:

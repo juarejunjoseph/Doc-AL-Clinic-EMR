@@ -12,6 +12,7 @@ import {
 import { DOCTOR_PROFILE } from '../constants/clinic.ts';
 import type {
   ClinicPublicProfile,
+  MedicineRecord,
   PatientRecord,
   PrescriptionLineItem,
   PrescriptionRecord,
@@ -19,26 +20,40 @@ import type {
   VisitRecord,
 } from '../types/clinic.ts';
 import {
+  applyMedicineSelectionToRxRow,
   calculateAgeFromBirthday,
+  filterMedicinesForPrescription,
   findClinicBranchDetails,
+  formatPrescriptionQtyDisplay,
 } from '../utils/clinicLogic.ts';
 import { authFetch } from '../lib/authClient.ts';
 import { DocAlLogo } from './DocAlLogo.tsx';
+import { QTY_TYPE_OPTIONS } from './InventoryView.tsx';
 
 interface PrescriptionModalProps {
   patient: PatientRecord;
   visit: VisitRecord;
   templates: RxTemplateRecord[];
+  medicines?: MedicineRecord[];
   clinicProfile?: ClinicPublicProfile | null;
   existingPrescription?: PrescriptionRecord | null;
   onClose: () => void;
   onSaved: () => Promise<void>;
 }
 
+const createEmptyRxRow = (): PrescriptionLineItem => ({
+  medicineName: '',
+  frequency: '',
+  quantity: '1',
+  quantityUnit: '',
+  medicineId: null,
+});
+
 export const PrescriptionModal: React.FC<PrescriptionModalProps> = ({
   patient,
   visit,
   templates,
+  medicines = [],
   clinicProfile = null,
   existingPrescription,
   onClose,
@@ -57,9 +72,15 @@ export const PrescriptionModal: React.FC<PrescriptionModalProps> = ({
   );
   const [items, setItems] = useState<PrescriptionLineItem[]>(
     existingPrescription?.items && existingPrescription.items.length > 0
-      ? existingPrescription.items
-      : [{ medicineName: '', frequency: '', quantity: '' }],
+      ? existingPrescription.items.map((item) => ({
+          ...item,
+          quantity: item.quantity || '1',
+          quantityUnit: item.quantityUnit ?? '',
+        }))
+      : [createEmptyRxRow()],
   );
+  const [activePreviewRow, setActivePreviewRow] = useState<number | null>(null);
+  const [highlightedMatchIdx, setHighlightedMatchIdx] = useState<number>(0);
 
   const [showSaveTemplateBox, setShowSaveTemplateBox] = useState(false);
   const [newTemplateName, setNewTemplateName] = useState('');
@@ -71,7 +92,7 @@ export const PrescriptionModal: React.FC<PrescriptionModalProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const doctorName = clinicProfile?.doctorName || DOCTOR_PROFILE.name;
-  const doctorCredentials = clinicProfile?.doctorCredentials || DOCTOR_PROFILE.credentials;
+  const doctorCredentials = clinicProfile?.doctorCredentials ?? DOCTOR_PROFILE.credentials;
   const doctorSpecialty = clinicProfile?.doctorSpecialty || DOCTOR_PROFILE.specialty;
   const doctorLicense = clinicProfile?.doctorLicenseNumber || DOCTOR_PROFILE.licenseNumber;
   const clinicBranch = useMemo(
@@ -93,28 +114,54 @@ export const PrescriptionModal: React.FC<PrescriptionModalProps> = ({
   }, [templates, templateSearch]);
 
   const handleLoadTemplate = (tpl: RxTemplateRecord) => {
-    setItems(tpl.items.map((item) => ({ ...item })));
+    setItems(
+      tpl.items.map((item) => ({
+        ...item,
+        quantity: item.quantity || '1',
+        quantityUnit: item.quantityUnit ?? '',
+      })),
+    );
     if (tpl.diagnosis) setDiagnosis(tpl.diagnosis);
     if (tpl.otherInstructions) setOtherInstructions(tpl.otherInstructions);
+    setActivePreviewRow(null);
     setNotice(`Loaded prefilled prescription: "${tpl.name}". You can edit items below.`);
     setErrorMsg(null);
   };
 
   const handleItemChange = (
     idx: number,
-    field: keyof PrescriptionLineItem,
+    field: 'medicineName' | 'frequency' | 'quantity' | 'quantityUnit',
     value: string,
   ) => {
     setItems((prev) =>
-      prev.map((row, i) => (i === idx ? { ...row, [field]: value } : row)),
+      prev.map((row, i) => {
+        if (i !== idx) return row;
+        if (field === 'medicineName') {
+          return { ...row, medicineName: value, medicineId: null };
+        }
+        return { ...row, [field]: value };
+      }),
     );
+    if (field === 'medicineName') {
+      setActivePreviewRow(idx);
+      setHighlightedMatchIdx(0);
+    }
+  };
+
+  const handleSelectMedicine = (idx: number, med: MedicineRecord) => {
+    setItems((prev) =>
+      prev.map((row, i) => (i === idx ? applyMedicineSelectionToRxRow(row, med) : row)),
+    );
+    setActivePreviewRow(null);
+    setHighlightedMatchIdx(0);
   };
 
   const handleAddRow = () => {
-    setItems((prev) => [...prev, { medicineName: '', frequency: '', quantity: '' }]);
+    setItems((prev) => [...prev, createEmptyRxRow()]);
   };
 
   const handleRemoveRow = (idx: number) => {
+    setActivePreviewRow((prev) => (prev === idx ? null : prev));
     setItems((prev) => (prev.length <= 1 ? prev : prev.filter((_, i) => i !== idx)));
   };
 
@@ -310,7 +357,7 @@ export const PrescriptionModal: React.FC<PrescriptionModalProps> = ({
                       </div>
                       {item.quantity && (
                         <span className="font-mono-num text-sm font-bold text-slate-900 shrink-0">
-                          #{item.quantity}
+                          {formatPrescriptionQtyDisplay(item.quantity, item.quantityUnit)}
                         </span>
                       )}
                     </li>
@@ -453,58 +500,164 @@ export const PrescriptionModal: React.FC<PrescriptionModalProps> = ({
                   </button>
                 </div>
 
+                <datalist id="rx-qty-type-options">
+                  {QTY_TYPE_OPTIONS.map((opt) => (
+                    <option key={opt} value={opt} />
+                  ))}
+                </datalist>
+
                 <div className="space-y-2.5">
-                  {items.map((item, idx) => (
-                    <div
-                      key={idx}
-                      className="grid grid-cols-1 md:grid-cols-12 gap-2 items-start border border-slate-200 p-3 bg-white"
-                    >
-                      <div className="md:col-span-5">
-                        <label className="block text-xs font-semibold text-slate-600 mb-1">
-                          Medicine Name &amp; Strength
-                        </label>
-                        <input
-                          type="text"
-                          value={item.medicineName}
-                          onChange={(e) => handleItemChange(idx, 'medicineName', e.target.value)}
-                          placeholder="e.g., Cefixime 200mg/tab"
-                          className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 bg-white text-slate-900"
-                        />
-                      </div>
-                      <div className="md:col-span-5">
-                        <label className="block text-xs font-semibold text-slate-600 mb-1">
-                          Frequency / Sig
-                        </label>
-                        <input
-                          type="text"
-                          value={item.frequency}
-                          onChange={(e) => handleItemChange(idx, 'frequency', e.target.value)}
-                          placeholder="e.g., 1 tab every 12 hrs for 7 days"
-                          className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 bg-white text-slate-900"
-                        />
-                      </div>
-                      <div className="md:col-span-2 flex items-end gap-1.5">
-                        <div className="flex-1">
-                          <label className="block text-xs font-semibold text-slate-600 mb-1">Qty</label>
+                  {items.map((item, idx) => {
+                    const previewMatches =
+                      activePreviewRow === idx
+                        ? filterMedicinesForPrescription(medicines, item.medicineName, 8)
+                        : [];
+
+                    return (
+                      <div
+                        key={idx}
+                        className="grid grid-cols-1 md:grid-cols-12 gap-2 items-start border border-slate-200 p-3 bg-white"
+                      >
+                        <div className="md:col-span-4 relative">
+                          <label className="block text-xs font-semibold text-slate-600 mb-1">
+                            Medicine Name &amp; Strength
+                          </label>
                           <input
                             type="text"
-                            value={item.quantity}
-                            onChange={(e) => handleItemChange(idx, 'quantity', e.target.value)}
-                            placeholder="14"
-                            className="w-full min-h-[44px] px-2.5 py-2 text-sm border border-slate-300 bg-white text-slate-900 font-mono-num"
+                            autoComplete="off"
+                            value={item.medicineName}
+                            onFocus={() => {
+                              setActivePreviewRow(idx);
+                              setHighlightedMatchIdx(0);
+                            }}
+                            onBlur={() => {
+                              setTimeout(() => {
+                                setActivePreviewRow((curr) => (curr === idx ? null : curr));
+                              }, 150);
+                            }}
+                            onChange={(e) => handleItemChange(idx, 'medicineName', e.target.value)}
+                            onKeyDown={(e) => {
+                              if (previewMatches.length === 0) return;
+                              if (e.key === 'ArrowDown') {
+                                e.preventDefault();
+                                setHighlightedMatchIdx((prev) =>
+                                  Math.min(previewMatches.length - 1, prev + 1),
+                                );
+                              } else if (e.key === 'ArrowUp') {
+                                e.preventDefault();
+                                setHighlightedMatchIdx((prev) => Math.max(0, prev - 1));
+                              } else if (e.key === 'Enter') {
+                                const selected = previewMatches[highlightedMatchIdx];
+                                if (selected) {
+                                  e.preventDefault();
+                                  handleSelectMedicine(idx, selected);
+                                }
+                              } else if (e.key === 'Escape') {
+                                setActivePreviewRow(null);
+                              }
+                            }}
+                            placeholder="Type keyword (e.g., Cefixime)"
+                            className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 bg-white text-slate-900 focus:outline-none focus:border-[#0B3B8C]"
+                          />
+
+                          {activePreviewRow === idx && previewMatches.length > 0 && (
+                            <div
+                              role="listbox"
+                              aria-label={`Medicine suggestions for row ${idx + 1}`}
+                              className="absolute left-0 right-0 top-full z-40 mt-0.5 bg-white border border-[#0B3B8C] shadow-lg max-h-64 overflow-y-auto divide-y divide-slate-200"
+                            >
+                              {previewMatches.map((med, matchIdx) => {
+                                const isActive = matchIdx === highlightedMatchIdx;
+                                return (
+                                  <button
+                                    key={med.id}
+                                    type="button"
+                                    role="option"
+                                    aria-selected={isActive}
+                                    onMouseDown={(e) => {
+                                      e.preventDefault();
+                                      handleSelectMedicine(idx, med);
+                                    }}
+                                    className={`w-full text-left px-3 py-2 cursor-pointer transition-colors ${
+                                      isActive ? 'bg-blue-50' : 'bg-white hover:bg-slate-50'
+                                    }`}
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="text-xs font-bold text-[#0B3B8C]">
+                                        {med.name}
+                                      </span>
+                                      <span className="text-[11px] font-semibold px-1.5 py-0.5 bg-slate-100 border border-slate-300 text-slate-700 shrink-0">
+                                        {med.unit}
+                                      </span>
+                                    </div>
+                                    {med.genericName && (
+                                      <p className="text-[11px] text-slate-500">
+                                        {med.genericName} · {med.form}
+                                      </p>
+                                    )}
+                                    {med.defaultFrequency && (
+                                      <p className="text-[11px] text-slate-700 mt-0.5 truncate">
+                                        Sig: {med.defaultFrequency}
+                                      </p>
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="md:col-span-4">
+                          <label className="block text-xs font-semibold text-slate-600 mb-1">
+                            Frequency / Sig
+                          </label>
+                          <input
+                            type="text"
+                            value={item.frequency}
+                            onChange={(e) => handleItemChange(idx, 'frequency', e.target.value)}
+                            placeholder="e.g., 1 tab every 12 hrs for 7 days"
+                            className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 bg-white text-slate-900"
                           />
                         </div>
-                        <button
-                          type="button"
-                          aria-label={`Remove medicine row ${idx + 1}`}
-                          onClick={() => handleRemoveRow(idx)}
-                          className="no-print min-h-[44px] min-w-[44px] flex items-center justify-center text-red-600 hover:bg-red-50 border border-slate-200 cursor-pointer"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+
+                        <div className="md:col-span-4 flex items-end gap-1.5">
+                          <div className="w-16 shrink-0">
+                            <label className="block text-xs font-semibold text-slate-600 mb-1">
+                              Qty
+                            </label>
+                            <input
+                              type="text"
+                              value={item.quantity}
+                              onChange={(e) => handleItemChange(idx, 'quantity', e.target.value)}
+                              placeholder="1"
+                              className="w-full min-h-[44px] px-2.5 py-2 text-sm border border-slate-300 bg-white text-slate-900 font-mono-num"
+                            />
+                          </div>
+                          <div className="flex-1 min-w-[88px]">
+                            <label className="block text-xs font-semibold text-slate-600 mb-1">
+                              Qty Type
+                            </label>
+                            <input
+                              type="text"
+                              list="rx-qty-type-options"
+                              value={item.quantityUnit ?? ''}
+                              onChange={(e) => handleItemChange(idx, 'quantityUnit', e.target.value)}
+                              placeholder="tab / bottle / pad"
+                              className="w-full min-h-[44px] px-2.5 py-2 text-sm border border-slate-300 bg-white text-slate-900"
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            aria-label={`Remove medicine row ${idx + 1}`}
+                            onClick={() => handleRemoveRow(idx)}
+                            className="no-print min-h-[44px] min-w-[44px] flex items-center justify-center text-red-600 hover:bg-red-50 border border-slate-200 cursor-pointer shrink-0"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
 

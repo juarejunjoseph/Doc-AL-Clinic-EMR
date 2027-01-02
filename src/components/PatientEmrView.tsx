@@ -22,6 +22,7 @@ import type {
   ActiveDispenseTarget,
   ClinicPublicProfile,
   MedicalCertificateRecord,
+  MedicineRecord,
   PatientRecord,
   PrescriptionRecord,
   RxTemplateRecord,
@@ -52,6 +53,7 @@ interface PatientEmrViewProps {
   certificates: MedicalCertificateRecord[];
   documents: ScannedDocumentRecord[];
   rxTemplates: RxTemplateRecord[];
+  medicines?: MedicineRecord[];
   clinicProfile?: ClinicPublicProfile | null;
   onSelectVisit: (visitId: number) => void;
   onOpenDispense: (target: ActiveDispenseTarget) => void;
@@ -67,6 +69,7 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
   certificates,
   documents,
   rxTemplates,
+  medicines = [],
   clinicProfile = null,
   onSelectVisit,
   onOpenDispense,
@@ -82,7 +85,7 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
       ? clinicProfile.clinics
       : DOCTOR_PROFILE.clinics;
   const doctorName = clinicProfile?.doctorName || DOCTOR_PROFILE.name;
-  const doctorCredentials = clinicProfile?.doctorCredentials || DOCTOR_PROFILE.credentials;
+  const doctorCredentials = clinicProfile?.doctorCredentials ?? DOCTOR_PROFILE.credentials;
   const doctorSpecialty = clinicProfile?.doctorSpecialty || DOCTOR_PROFILE.specialty;
   const doctorLicense = clinicProfile?.doctorLicenseNumber || DOCTOR_PROFILE.licenseNumber;
 
@@ -129,7 +132,6 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
   const [fuWeight, setFuWeight] = useState('');
 
   // Active Visit Notes inside Visit Folder Modal
-  const [status, setStatus] = useState(visit.status);
   const [chiefComplaints, setChiefComplaints] = useState(visit.chiefComplaints ?? '');
   const [presentIllness, setPresentIllness] = useState(visit.presentIllness ?? '');
   const [pastMedicalHistory, setPastMedicalHistory] = useState(visit.pastMedicalHistory ?? '');
@@ -172,7 +174,6 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
   const activeVisit = folderVisit ?? visit;
 
   useEffect(() => {
-    setStatus(activeVisit.status);
     setChiefComplaints(activeVisit.chiefComplaints ?? '');
     setPresentIllness(activeVisit.presentIllness ?? '');
     setPastMedicalHistory(activeVisit.pastMedicalHistory ?? '');
@@ -360,16 +361,14 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
     setShowApptReminderModal(true);
   };
 
-  const handleSaveNotes = async (nextStatus?: string, openReminderPrompt: boolean = false) => {
+  const handleSaveNotes = async (openReminderPrompt: boolean = false) => {
     setIsSavingNotes(true);
     setSaveNotice(null);
     setErrorMsg(null);
     try {
-      const targetStatus = nextStatus ?? status;
       const res = await authFetch(`/api/visits/${activeVisit.id}`, {
         method: 'PATCH',
         body: JSON.stringify({
-          status: targetStatus,
           chiefComplaints,
           presentIllness,
           pastMedicalHistory,
@@ -383,7 +382,6 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to save chart.');
-      setStatus(targetStatus);
       await onRefresh();
       setSaveNotice('Clinical chart saved.');
       if (openReminderPrompt) {
@@ -711,7 +709,6 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
                 <th className="py-2.5 px-3 text-center">Rx</th>
                 <th className="py-2.5 px-3 text-center">Certs</th>
                 <th className="py-2.5 px-3 text-center">Scans</th>
-                <th className="py-2.5 px-3">Status</th>
                 <th className="py-2.5 px-3 text-right">Open</th>
               </tr>
             </thead>
@@ -744,9 +741,6 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
                     <td className="py-2.5 px-3 text-center font-mono-num">{rxCount}</td>
                     <td className="py-2.5 px-3 text-center font-mono-num">{certCount}</td>
                     <td className="py-2.5 px-3 text-center font-mono-num">{scanCount}</td>
-                    <td className="py-2.5 px-3 text-xs font-semibold text-slate-700 whitespace-nowrap">
-                      {v.status}
-                    </td>
                     <td className="py-2.5 px-3 text-right whitespace-nowrap">
                       <button
                         type="button"
@@ -978,21 +972,6 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
               </div>
 
               <div className="flex items-center gap-3">
-                <div className="flex items-center gap-1.5">
-                  <label htmlFor="visit-status-select" className="text-xs font-semibold text-blue-100">
-                    Status:
-                  </label>
-                  <select
-                    id="visit-status-select"
-                    value={status}
-                    onChange={(e) => handleSaveNotes(e.target.value)}
-                    className="px-2.5 py-1 text-xs font-bold bg-white text-slate-900 border border-slate-300"
-                  >
-                    <option value="Arrived">Arrived</option>
-                    <option value="In Consultation">In Consultation</option>
-                    <option value="Consultation Completed">Consultation Completed</option>
-                  </select>
-                </div>
                 <button
                   type="button"
                   aria-label="Close visit folder modal"
@@ -1125,7 +1104,7 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
                       <button
                         type="button"
                         disabled={isSavingNotes}
-                        onClick={() => handleSaveNotes(undefined, true)}
+                        onClick={() => handleSaveNotes(true)}
                         className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold bg-[#0B3B8C] hover:bg-[#082d6b] text-white cursor-pointer"
                       >
                         <Save className="w-3.5 h-3.5" />
@@ -1483,6 +1462,7 @@ export const PatientEmrView: React.FC<PatientEmrViewProps> = ({
           patient={patient}
           visit={activeVisit}
           templates={rxTemplates}
+          medicines={medicines}
           clinicProfile={clinicProfile}
           existingPrescription={activeRx}
           onClose={() => setShowRxModal(false)}

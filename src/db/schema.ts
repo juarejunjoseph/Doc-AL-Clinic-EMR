@@ -12,6 +12,7 @@ export interface PrescriptionLineItem {
   medicineName: string;
   frequency: string;
   quantity: string;
+  quantityUnit?: string;
   medicineId?: number | null;
 }
 
@@ -153,6 +154,7 @@ export const medicines = pgTable('medicines', {
   genericName: text('generic_name'),
   form: text('form').notNull(),
   unit: text('unit').notNull(),
+  defaultFrequency: text('default_frequency'),
   reorderLevel: integer('reorder_level').default(20).notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });

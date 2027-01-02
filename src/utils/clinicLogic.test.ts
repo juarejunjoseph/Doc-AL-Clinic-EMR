@@ -1,18 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applyMedicineSelectionToRxRow,
   buildAppointmentReminderEmail,
   buildClinicLocalUrl,
+  buildVisitBaselineHistory,
   calculateAgeFromBirthday,
   calculateBmi,
   computeBatchReceiptTotalQty,
   computeDefaultReminderSendDate,
   computeInventoryCountVariance,
   escapeHtml,
+  filterExistingPatientsForFollowUp,
+  filterMedicinesForPrescription,
   findClinicBranchDetails,
   formatAppointmentDateHuman,
   formatClinicCode,
   formatPatientNumber,
+  formatPrescriptionQtyDisplay,
   formatVisitFolderType,
   formatVisitOrdinal,
   getExpiryStatus,
@@ -22,6 +27,7 @@ import {
   getStockStatus,
   groupPatientsWithLatestVisit,
   isAuthorizedDoctorEmail,
+  maskContactNumber,
   matchPrescriptionItemsToInventory,
   planFefoDeduction,
   resolveClinicShareBaseUrl,
@@ -231,3 +237,144 @@ test('findClinicBranchDetails and matchPrescriptionItemsToInventory map schedule
   assert.equal(rows[2].quantity, '1');
 });
 
+test('filterExistingPatientsForFollowUp supports Google-style multi-token search by name, PN, or phone', () => {
+  const patients = [
+    { id: 1, mrn: 'PN-260001', firstName: 'Jun', lastName: 'Juare', contactNumber: '09171112222', address: 'Roxas City' },
+    { id: 2, mrn: 'PN-260002', firstName: 'Maria', lastName: 'Santos', contactNumber: '09183334444', address: 'Panay, Capiz' },
+    { id: 3, mrn: 'PN-260003', firstName: 'Aldrin', lastName: 'Reyes', contactNumber: '09195556666', address: 'Dao, Capiz' },
+  ];
+
+  assert.equal(filterExistingPatientsForFollowUp(patients, '', 2).length, 2);
+  assert.deepEqual(
+    filterExistingPatientsForFollowUp(patients, 'pn-260002').map((p) => p.id),
+    [2],
+  );
+  assert.deepEqual(
+    filterExistingPatientsForFollowUp(patients, 'jun juare').map((p) => p.id),
+    [1],
+  );
+  assert.deepEqual(
+    filterExistingPatientsForFollowUp(patients, '0919555').map((p) => p.id),
+    [3],
+  );
+  assert.deepEqual(filterExistingPatientsForFollowUp(patients, 'nonexistent'), []);
+});
+
+test('maskContactNumber hides leading digits for public kiosk patient lookup', () => {
+  assert.equal(maskContactNumber('09673376083'), '••••6083');
+  assert.equal(maskContactNumber('1234'), '••••');
+  assert.equal(maskContactNumber(''), 'No mobile on file');
+});
+
+test('buildVisitBaselineHistory preserves screening history text cleanly', () => {
+  assert.deepEqual(
+    buildVisitBaselineHistory({
+      isSmoker: true,
+      isDrinker: false,
+      hasSurgicalHistory: true,
+      surgicalHistoryNotes: 'Appendectomy 2018',
+      hasObHistory: false,
+      hasSexualHistory: false,
+    }),
+    {
+      pastMedicalHistory: 'Surgical history: Appendectomy 2018',
+      personalSocialHistory: 'Smoker · Surgical: Appendectomy 2018',
+    },
+  );
+  assert.deepEqual(
+    buildVisitBaselineHistory({
+      isSmoker: false,
+      isDrinker: false,
+      hasSurgicalHistory: false,
+      hasObHistory: false,
+      hasSexualHistory: false,
+    }),
+    {
+      pastMedicalHistory: 'None reported',
+      personalSocialHistory: 'Non-smoker, non-drinker',
+    },
+  );
+});
+
+test('filterMedicinesForPrescription ranks matching medicines by keyword across brand, generic, and unit', () => {
+  const catalog = [
+    {
+      id: 1,
+      name: 'Cefixime (Bacticef) 200 mg/tablet',
+      genericName: 'Cefixime',
+      form: 'Tablet',
+      unit: 'tablet',
+      defaultFrequency: '1 tablet every 12 hours for 7 days',
+    },
+    {
+      id: 2,
+      name: 'Kamillosan Plus Throat Spray',
+      genericName: 'Chamomile + Essential Oils',
+      form: 'Spray',
+      unit: 'bottle',
+      defaultFrequency: '2 puffs 3-4x/day as needed',
+    },
+    {
+      id: 3,
+      name: 'Alcohol Prep Pad 70%',
+      genericName: 'Isopropyl Alcohol',
+      form: 'Patch / Pad',
+      unit: 'pad',
+      defaultFrequency: 'Apply topically before injection',
+    },
+  ];
+
+  assert.equal(filterMedicinesForPrescription(catalog, '', 2).length, 2);
+  assert.deepEqual(
+    filterMedicinesForPrescription(catalog, 'kamillosan').map((m) => m.id),
+    [2],
+  );
+  assert.deepEqual(
+    filterMedicinesForPrescription(catalog, 'bottle').map((m) => m.id),
+    [2],
+  );
+  assert.deepEqual(
+    filterMedicinesForPrescription(catalog, 'pad').map((m) => m.id),
+    [3],
+  );
+  assert.deepEqual(
+    filterMedicinesForPrescription(catalog, 'cefixime 200').map((m) => m.id),
+    [1],
+  );
+});
+
+test('applyMedicineSelectionToRxRow defaults qty to 1 and populates frequency and qty unit', () => {
+  const pickedBottle = applyMedicineSelectionToRxRow(
+    { medicineName: 'kami', frequency: '', quantity: '' },
+    {
+      id: 2,
+      name: 'Kamillosan Plus Throat Spray',
+      unit: 'bottle',
+      defaultFrequency: '2 puffs 3-4x/day as needed for throat discomfort',
+    },
+  );
+  assert.equal(pickedBottle.medicineId, 2);
+  assert.equal(pickedBottle.medicineName, 'Kamillosan Plus Throat Spray');
+  assert.equal(pickedBottle.frequency, '2 puffs 3-4x/day as needed for throat discomfort');
+  assert.equal(pickedBottle.quantity, '1');
+  assert.equal(pickedBottle.quantityUnit, 'bottle');
+
+  const switchedToPadNoDefault = applyMedicineSelectionToRxRow(pickedBottle, {
+    id: 3,
+    name: 'Alcohol Prep Pad 70%',
+    unit: 'pad',
+    defaultFrequency: null,
+  });
+  assert.equal(switchedToPadNoDefault.medicineId, 3);
+  assert.equal(switchedToPadNoDefault.frequency, '');
+  assert.equal(switchedToPadNoDefault.quantity, '1');
+  assert.equal(switchedToPadNoDefault.quantityUnit, 'pad');
+});
+
+test('formatPrescriptionQtyDisplay formats numeric qty + unit cleanly without duplicating legacy units', () => {
+  assert.equal(formatPrescriptionQtyDisplay('1', 'bottle'), '#1 bottle');
+  assert.equal(formatPrescriptionQtyDisplay('14', 'tablet'), '#14 tablet');
+  assert.equal(formatPrescriptionQtyDisplay('1 bottle', 'bottle'), '#1 bottle');
+  assert.equal(formatPrescriptionQtyDisplay('10', ''), '#10');
+  assert.equal(formatPrescriptionQtyDisplay('', 'pad'), '');
+});

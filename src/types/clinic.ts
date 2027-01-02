@@ -2,6 +2,7 @@ export interface PrescriptionLineItem {
   medicineName: string;
   frequency: string;
   quantity: string;
+  quantityUnit?: string;
   medicineId?: number | null;
 }
 
@@ -129,6 +130,7 @@ export interface MedicineRecord {
   genericName: string | null;
   form: string;
   unit: string;
+  defaultFrequency: string | null;
   reorderLevel: number;
   createdAt: string;
 }
